@@ -17,9 +17,16 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import re
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from app.answers.cache import VerifiedAnswerCache
 
 from app.ai.guard import check_text
 from app.ai.job_assistant import AIResponseError, AIUnavailable, JobAssistant, generate_grounded
@@ -44,6 +51,10 @@ class MemoryHit:
     company: str = ""
     portal: str = ""
     job_key: str = ""
+    status: str = "active"
+    updated_at: datetime | None = field(default_factory=datetime.utcnow)
+    expires_at: datetime | None = None
+    provenance: dict = field(default_factory=dict)
 
 
 # (normalised question[, company, portal, job title]) -> your saved answer(s) for it
@@ -99,7 +110,7 @@ def describe_sources(sources: list[str]) -> str:
 class Answerer:
     def __init__(self, profile: Profile, assistant: JobAssistant | None = None,
                  memory_lookup: MemoryLookup | None = None, min_confidence: float | None = None,
-                 allow_ai: bool = True) -> None:
+                 allow_ai: bool = True, answer_cache: VerifiedAnswerCache | None = None) -> None:
         self.profile = profile
         self.assistant = assistant
         self.memory_lookup = memory_lookup or (lambda _q: None)
@@ -112,12 +123,16 @@ class Answerer:
         self.knowledge = CandidateKnowledge(profile)
         self.composer = Composer(self.knowledge)
         self._ai_ok: bool | None = None
+        self._ai_retry_at = 0.0
+        self.answer_cache = answer_cache
 
     async def _ai_available(self) -> bool:
         if not (self.allow_ai and self.assistant is not None):
             return False
-        if self._ai_ok is None or self._ai_ok:
+        if self._ai_ok is None or self._ai_ok or time.monotonic() >= self._ai_retry_at:
             self._ai_ok = await self.assistant.available()
+            if not self._ai_ok:
+                self._ai_retry_at = time.monotonic() + 30
         return self._ai_ok
 
     async def repair_format(self, constraints: dict, choices: list[str]) -> str | None:
@@ -152,6 +167,15 @@ class Answerer:
         det = resolve(ctx, self.profile)  # profile rules first: a recognised fact never depends on the local AI's guess
         intent = await self.intent(ctx, rule_matched=det is not None)
         cat = intent.category
+        # Consent is a user choice even when the intent classifier or custom regex says otherwise.
+        if consent_commitment(ctx.question):
+            remembered = self._memory(nq, ctx, cat)
+            if remembered is not None:
+                remembered.category, remembered.mode = Category.LEGAL_DECLARATION.value, "memory"
+                remembered.sources = ["your saved answer"]
+                return remembered
+            return Answer(None, 0.0, "none", needs_review=True, category=Category.LEGAL_DECLARATION.value,
+                          mode="ask", note="Explicit consent for this employer and policy is not saved")
 
         def tag(a: Answer, mode: str, sources: list[str] | None = None) -> Answer:
             a.category, a.mode = cat.value, mode
@@ -203,7 +227,19 @@ class Answerer:
         if remembered is not None:
             return tag(remembered, "memory", ["your saved answer"])
 
+        if self.answer_cache is not None:
+            try:
+                cached = self.answer_cache.lookup(ctx)
+            except Exception as exc:  # optional optimization: a storage failure must not replace a grounded answer
+                log.warning("Generated-answer cache unavailable (%s)", exc.__class__.__name__)
+                cached = None
+            if cached is not None:
+                return cached
+
         # 4. written answers grounded in your verified information
+        if (cat in {Category.TECHNICAL_EXPERIENCE, Category.PROJECT_EXPERIENCE} and intent.narrative
+                and not re.search(r"how many|how long|\byears?\b|\bmonths?\b", ctx.question, re.I)):
+            missing = None
         generative = cat in GENERATIVE or det is OPEN_ENDED or (det is not None and det.open_ended) or wants_prose
         if generative and missing is None:
             optional_ok = cat in {Category.WHY_ROLE, Category.WHY_COMPANY, Category.WHY_HIRE, Category.COVER_LETTER,
@@ -211,6 +247,9 @@ class Answerer:
             if ctx.required or optional_ok:
                 gen = await self._generate(ctx, intent)
                 if gen is not None:
+                    if re.search(r"traffic\s*/\s*scale|requests?\s+per|how many (?:users|requests)|traffic.+accountable", ctx.question, re.I):
+                        gen.needs_review = True
+                        gen.note += "; draft only: exact production traffic/scale and accountability need user confirmation"
                     return tag(gen, gen.mode)
 
         # 5. never guess optional questions
@@ -241,6 +280,8 @@ class Answerer:
         if real_options(ctx.options):
             return None  # a choice question is not a writing task
         budget = Budget.for_field(ctx.field_type, ctx.max_length, cat)
+        if cat == Category.PROJECT_EXPERIENCE and not ctx.max_length and intent.narrative:
+            budget = Budget("medium", 600)
         if (budget.size != "short" or not recognised) and await self._ai_available():
             ai = await self._generate_with_ai(ctx, cat, budget, intent)
             if ai is not None:
@@ -257,7 +298,7 @@ class Answerer:
     async def _generate_with_ai(self, ctx: QuestionContext, cat: Category, budget: Budget,
                                 intent: Intent) -> Answer | None:
         assert self.assistant is not None
-        block = self.knowledge.prompt_block(ctx.job) + self._derived_block(intent)
+        block = self.knowledge.prompt_block(ctx.job, question=ctx.question) + self._derived_block(intent)
         try:
             data = await generate_grounded(self.assistant, knowledge_block=block, category=cat.value,
                                            question=ctx.question, job=ctx.job, length=budget.size,
@@ -273,7 +314,7 @@ class Answerer:
         job_text = " ".join(x for x in [ctx.job.title, ctx.job.company, ctx.job.description] if x) if ctx.job else ""
         facts = self.profile.facts_for_ai() | {"derived": block}
         guard = check_text(text, facts, job_text + " " + (ctx.page_context or ""),
-                           profile_skills=self.profile.skills.all)
+                           allow_job_numbers=False, profile_skills=self.profile.skills.all)
         if not guard.ok:
             log.info("Generated answer rejected by the guard: %s", "; ".join(guard.violations))
             return None
@@ -288,6 +329,8 @@ class Answerer:
             conf = float(data.get("confidence") or 0.7)
         except (TypeError, ValueError):
             conf = 0.7
+        if not math.isfinite(conf):
+            return None  # use the deterministic composer instead of trusting invalid model confidence
         conf = min(conf / 100 if conf > 1 else conf, 0.92) * guard.score
         if not any(not k.startswith("job.") for k in sources):
             conf = min(conf, 0.7)  # nothing in it traces back to your profile
@@ -303,7 +346,7 @@ class Answerer:
         lines = []
         for skill in intent.skill_focus[:3]:
             yrs, src = self.knowledge.skill_years(skill)
-            if yrs is not None and yrs >= 0.5:
+            if yrs is not None and any(key.startswith("skills.years") for key in src):
                 from app.answers.knowledge import fmt_years
 
                 lines.append(f"[derived.skill_years.{skill}] {fmt_years(yrs)} years with {skill} "
@@ -324,12 +367,18 @@ class Answerer:
         c, t = _norm_company(company), _title_key(title)
 
         def applies(h: MemoryHit) -> bool:
+            from app.answers.memory_policy import usable
+            if h.scope == "category" and h.question and canonical_key(h.question) != key:
+                return False
+            if not usable(h.question or ctx.question, h.answer, status=h.status, updated_at=h.updated_at,
+                          expires_at=h.expires_at):
+                return False
             if h.scope == "job":
-                return bool(t) and h.job_key == t and h.company == c
+                return bool(c and t) and h.job_key == t and h.company == c
             if h.scope == "company":
-                return not h.company or h.company == c  # an employer-specific answer stays with that employer
+                return bool(c) and h.company == c
             if h.scope == "portal":  # e.g. "How did you find us on Naukri?" is not reused on LinkedIn
-                return not h.portal or not ctx.portal or h.portal == ctx.portal
+                return bool(ctx.portal) and h.portal == ctx.portal
             return True
 
         order = {"job": 0, "company": 1, "portal": 2}
@@ -342,7 +391,9 @@ class Answerer:
             return None
         if cat in CONTEXT_SPECIFIC and hit.scope not in {"company", "job"}:
             return None
-        return Answer(hit.answer, 0.97, "memory", note="your saved answer")
+        if consent_commitment(ctx.question) and hit.scope not in {"company", "job"}:
+            return None  # legacy global consent is not authorization for a new employer's terms
+        return Answer(hit.answer, 0.97, "memory", note="your saved answer", sources=["your saved answer"])
 
     def _keyed_memory(self, ctx: QuestionContext, cat: Category) -> Answer | None:
         """An answer you gave once is reused for every wording of that question: 'Years with MongoDB' (and 'How long
@@ -353,24 +404,47 @@ class Answerer:
         hit = self._saved(key, ctx)
         if hit is None or not hit.answer:
             return None
+        if key == "fact: employment status":
+            v = hit.answer.strip().lower()
+            employed = True if v in {"yes", "employed", "working"} else False if v in {"no", "unemployed", "not employed", "not working"} else None
+            if employed is None:
+                return None
+            status_control = "employment status" in ctx.question.lower() or any("employed" in o.lower() for o in ctx.options)
+            return Answer(("Employed" if employed else "Unemployed") if status_control else ("Yes" if employed else "No"),
+                          0.95, "memory", yes_no=employed, note="your saved employment status", sources=["your saved answer"])
         if not key.startswith("skill years: "):
             return Answer(hit.answer, 0.95, "memory", note=f"your saved answer ({key.split(': ', 1)[1]})")
         if cat not in {Category.EXPERIENCE, Category.UNKNOWN}:
             return None
-        m = re.search(r"\d+(?:\.\d+)?", hit.answer)
-        if not m:
+        from app.answers.memory_policy import exact_years, experience_option_scale
+        yrs = exact_years(hit.answer)
+        if yrs is None:
             return None
-        yrs = float(m.group(0))
         months = bool(re.search(r"\bmonths?\b", ctx.question, re.I)) and not re.search(r"years?\s+and\s+months",
                                                                                      ctx.question, re.I)
-        shown = str(int(round(yrs * 12))) if months else (str(int(yrs)) if yrs.is_integer() else str(yrs))
-        return Answer(shown, 0.95, "memory", numeric=yrs, note=f"your saved answer for {key.split(': ', 1)[1]} years")
+        shown = f"{yrs * 12:g}" if months else (str(int(yrs)) if yrs.is_integer() else str(yrs))
+        return Answer(shown, 0.95, "memory", numeric=yrs, unit_scale=experience_option_scale(ctx.question, ctx.options), note=f"your saved answer for {key.split(': ', 1)[1]} years")
 
     # ------------------------------------------------------------------ fit to the control
     def _finalize(self, ctx: QuestionContext, ans: Answer) -> Answer:
+        from app.answers.memory_policy import invalid_reason
+        if ans.value and invalid_reason(ctx.question, ans.value):
+            ans.value, ans.confidence, ans.needs_review = None, 0.0, True
+            ans.note = "Invalid answer quarantined: question echo or placeholder"
+        if ctx.field_type == "number" and ans.value and not re.fullmatch(r"\d+(?:\.\d+)?", ans.value.strip()):
+            ans.needs_review = True
+            ans.note += "; exact numeric value is not verified for this control"
+        if not math.isfinite(ans.confidence):
+            ans.confidence = 0.0
+            ans.needs_review = True
+            ans.note = "Invalid non-finite confidence; manual review required"
         opts = real_options(ctx.options)
+        unreadable_choices = bool(opts) and all(normalize_question(o) == normalize_question(ctx.question) for o in opts)
         if ans.choices and ctx.field_type == "checkbox_group" and all(c in opts for c in ans.choices):
             ans.value = "; ".join(ans.choices)  # several options of this form, by their own text
+        elif unreadable_choices and ctx.field_type in {"select", "radio", "checkbox_group"}:
+            ans.note += "; choice labels repeat the question; supported answer retained but control needs inspection"
+            ans.needs_review, ans.confidence = True, min(ans.confidence, 0.3)
         elif ans.value is not None and opts and ctx.field_type in {"select", "radio", "checkbox_group"}:
             picked = choose_option(ans.value, opts, numeric=ans.numeric, yes_no=ans.yes_no,
                                    unit_scale=ans.unit_scale)
@@ -445,6 +519,7 @@ def skill_years_key(question: str) -> str | None:
 
 # Personal facts the profile has no field for. Asked once; the answer is then reused for every wording.
 _FACT_KEYS: list[tuple[str, re.Pattern[str]]] = [(k, re.compile(rx, re.I)) for k, rx in [
+    ("employment status", r"currently\s+(?:employed|working)|current\s+employment\s+status"),
     ("date of birth", r"date\s+of\s+birth|\bdob\b|birth\s*date|\bbirthday\b"),
     ("age", r"^(?:your\s+)?age(?:\s*\(?in\s+years\)?)?$|what\s+is\s+your\s+age|how\s+old\s+are\s+you"),
     ("hometown", r"home\s*town|native\s+(?:place|city|town)"),
@@ -484,16 +559,24 @@ def canonical_key(question: str) -> str | None:
     return skill_years_key(question) or fact_key(question)
 
 
+def consent_commitment(question: str) -> bool:
+    """Consent is an employer decision, unlike a reusable candidate fact such as a criminal-history answer."""
+    from app.answers.memory_policy import consent_question
+    return consent_question(question)
+
+
 def memory_scope(category: str, question: str, company: str, portal: str = "") -> tuple[str, str]:
     """How widely a saved answer may be reused: employer-specific questions stay with that employer,
     questions naming a job portal stay with that portal, everything else is reused everywhere."""
     c = _norm_company(company)
     q = (question or "").lower()
+    if consent_commitment(question):
+        return "company", c
     if _PORTAL_NAMES.search(q) and portal:
         return "portal", portal
     mentions_company = bool(c) and c in re.sub(r"[^a-z0-9]+", " ", q)
     dated = bool(re.search(r"\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|"
                            r"\b(?:today|tomorrow|this\s+week)\b", q))
-    if category in {c_.value for c_ in CONTEXT_SPECIFIC} or mentions_company or dated:
+    if category in {c_.value for c_ in CONTEXT_SPECIFIC} or mentions_company or dated or consent_commitment(question):
         return "company", c
     return "global", ""

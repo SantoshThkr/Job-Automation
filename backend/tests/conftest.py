@@ -86,10 +86,10 @@ def profile():
 @pytest.fixture
 def clean_db():
     from app.db import session_scope
-    from app.models import AgentState, AnswerMemory, Application, ApplicationEvent, Job, QuestionAnswer, Run
+    from app.models import AgentState, AnswerMemory, AnswerMemoryRevision, Application, ApplicationEvent, GeneratedAnswer, Job, QuestionAnswer, Run
 
     with session_scope() as s:
-        for model in (QuestionAnswer, ApplicationEvent, Application, Job, AnswerMemory, Run):
+        for model in (QuestionAnswer, ApplicationEvent, Application, Job, AnswerMemoryRevision, AnswerMemory, GeneratedAnswer, Run):
             s.query(model).delete()
         st = AgentState.get(s)
         st.desired_state = "STOPPED"

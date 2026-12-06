@@ -73,8 +73,6 @@ def _window(stored: dict) -> None:
     ("a month ago", 30, False),
     ("Just now", 0, False),
     ("Few hours ago", 0, False),
-    ("Today", 0, False),
-    ("Yesterday", 1, False),
 ])
 def test_a_relative_label_is_counted_from_when_it_was_read(label, days, open_ended):
     p = parse_label(label, seen=NOW)
@@ -165,10 +163,10 @@ def test_verdict_by_age(india, posted, window, state):
     assert verdict(posted, window, now=NOW)[0] == state
 
 
-@pytest.mark.parametrize("age,state", [(0, "in"), (7, "in"), (8, "out")])
+@pytest.mark.parametrize("age,state", [(0, "in"), (6, "in"), (7, "unknown"), (8, "out")])
 @pytest.mark.parametrize("clock", [time(0, 5), time(12, 0), time(23, 55)])
-def test_a_calendar_date_counts_calendar_days(india, age, state, clock):
-    """'The last 7 days' are today and the 7 days before it - at any time of day."""
+def test_a_calendar_date_is_an_interval_in_a_rolling_window(india, age, state, clock):
+    """Without a clock time, the boundary day may be either inside or outside the rolling window."""
     today = date(2026, 10, 14)
     now = datetime.combine(today, clock, tzinfo=IST).astimezone(UTC).replace(tzinfo=None)
     posted = parse_date((today - timedelta(days=age)).isoformat(), now=now)
@@ -617,14 +615,14 @@ def test_the_job_list_follows_the_window(client, india):
     jobs, info = listed(recency="true")
     assert set(jobs) == {"l-new", "l-undated", "l-edge"} and info["applied"] is True and info["days"] == 7
     jobs, _ = listed(recency="true", include_undated="false")
-    assert set(jobs) == {"l-new", "l-edge"}
+    assert set(jobs) == {"l-new"}  # the boundary day has no clock time: it is uncertain
     jobs, info = listed()  # history: every posting date
     assert set(jobs) == {"l-new", "l-old", "l-undated", "l-page-old", "l-edge"} and info["applied"] is False
     assert jobs["l-old"]["recency"] == "out" and jobs["l-old"]["posted_open_ended"] is True
     assert jobs["l-undated"]["recency"] == "unknown" and jobs["l-undated"]["posted_at"] is None
     assert jobs["l-new"]["recency"] == "in" and jobs["l-new"]["posted_label"].startswith("on ")
     assert jobs["l-page-old"]["posted_source"] == "page" and jobs["l-page-old"]["posted_age_days"] == 111
-    assert jobs["l-edge"]["posted_age_days"] == 7 and jobs["l-edge"]["recency"] == "in"
+    assert jobs["l-edge"]["posted_age_days"] == 7 and jobs["l-edge"]["recency"] == "unknown"
 
 
 def test_a_job_page_says_when_it_was_posted_and_why_it_is_not_applied_to(client):

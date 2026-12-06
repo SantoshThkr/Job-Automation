@@ -72,47 +72,21 @@ make try URL="https://careers.example.com/jobs/123" MODE=review  # asks you in t
 1. **Search** every query × location on each selected portal (`profile.json → search`).
 2. **Pre-screen titles** (excluded keywords, intern/director, QA/DevOps/data/mobile) without opening the page.
 3. **Read the job** (full description, skills, experience, salary). Closed/expired postings are marked `EXPIRED`.
-4. **Evaluate**: deterministic rules + local AI (always for generic or full-stack titles, otherwise only when
-   borderline). Java/.NET/PHP full-stack roles are skipped unless the description is genuinely frontend-heavy;
-   React + Python/Node is accepted; React/Next.js titles get a priority boost, Angular-only a small penalty;
-   frontend + AI (LLM/RAG/agents) roles are recognised. Unclear jobs go to *Needs you → Should I apply?*.
-   A score alone never applies: a hard requirement (years, location, an excluded keyword, a description that is
-   measurably not frontend work - under your minimum by 20 points or more) skips the job whatever its score, and
-   the recorded reason says so ("... a hard requirement - skipped although the overall fit is 85"). A title that
-   names another role family ("Node.js Developer", "Java or Kotlin & React.js Developer") is never applied to on
-   its score: below your frontend minimum it is skipped, above it the decision is yours - as for a junior-level
-   title when you are senior, and for a description that requires two or more core skills of another platform
-   you do not list (React Native / Android / iOS, Java / Spring / .NET ...). The local
-   model may settle what the rules could not read (an unclear title, a thin description); it cannot turn a job
-   the rules *measured* as backend-heavy or mismatched into "apply".
-   The experience asked for is read from the portal's field first; a junior range there ("0-2 Yrs") is not
-   believed when the description asks for clearly more (the description is used) or when only the title says
-   Senior (the job waits for your decision). Years that describe the employer ("10+ years of industry presence")
-   and the end of a range ("7 - 10 years") are not read as a higher requirement.
-   **When you change your preferences**, recent jobs that were skipped for a hard requirement under the old ones
-   are evaluated again at the start of the next run (rules only, nothing is opened): still blocked → stay
-   skipped; now relevant → queued; borderline → *Needs decision*. Jobs you skipped yourself are never revisited.
-   **What decides, in order** (every decision carries *reason codes* - `TITLE_EXCLUDED_KEYWORD`, `FRONTEND_SHARE_LOW`,
-   `FULLSTACK_BACKEND_HEAVY`, `FOREIGN_STACK`, `EXPERIENCE_ABOVE`, `CMS_ROLE`, `EMPLOYMENT_TERMS`, `THIN_EVIDENCE`,
-   `TOO_OLD`, `DUPLICATE` ... - each marked *blocker* (never applied to on its score) or *flag* (yours to decide), and
-   *decided by* `rules` or `rules+ai`):
-   * the frontend share quotes the technologies the description names ("frontend: React, CSS; backend/other: Java,
-     Spring Boot", or "the description names no frontend technology");
-   * a full-stack role at 35-50 % frontend whose required backend is in your own skills (Node.js / Express, Python /
-     FastAPI / Flask ...) with React / Next.js / TypeScript / Angular required is accepted; one built on a backend
-     platform you do not list (Java, .NET, Django, Go ...) under 40 % frontend - or a generic title over such a stack
-     under your minimum - is left out;
-   * an "AI Engineer" title is read, not skipped from the title (its description decides);
-   * a CMS site-building role (WordPress, Shopify, Magento, Wix ...) without React / Angular / Vue / TypeScript work is
-     left out, and so is a role customising a vendor platform (ServiceNow, Pega, OutSystems, Workday, Guidewire,
-     Sitecore, AEM, Power Apps ...) that requires no such work - a frontend-titled role on a CMS or platform, or one
-     that also requires React / Angular / TypeScript, is yours to decide; a designer's title, freelance /
-     contract / part-time / hourly / night-shift terms, and a share resting on fewer than three recognisable skills
-     are yours to decide;
-   * years that describe the employer ("a company with over 25 years of experience in ...", "For over 20 years,
-     Microsoft and its partners have recommended ...") are not a requirement.
-   The local model may only settle what the rules could not read (an unclear title, a thin description); it never
-   overrides a blocker or a flag about terms, stacks or seniority.
+4. **Evaluate**: deterministic rules inspect the full description, required versus preferred skills,
+   alternative stacks, experience, location, authorization and employment restrictions. React/Next.js roles
+   receive priority; full-stack React + Node/Python and AI application roles are considered against documented
+   skills and responsibilities. A lower advertised experience band alone is acceptable; explicit maximums,
+   graduation restrictions and mandatory requirements still matter. A frontend percentage alone does not establish
+   eligibility. Unsupported mandatory stacks, CMS/platform specialization and unclear responsibilities can block
+   a job or leave it for review.
+   When matching AI is enabled, viable candidates without deterministic blockers are sent to Ollama. The
+   `ai_for_ambiguous_only` profile field is currently retained for compatibility but does not restrict these calls.
+   AI cannot override hard blockers. Its proposed requirement quotations and resume ID are validated.
+   Without the model, deterministic rules continue and record why AI was unavailable.
+   Every decision records its reasons, blockers, flags, resume comparison and profile revision. Recent jobs skipped
+   under changed preferences may be reconsidered; posting dates and prior submission history still gate the queue.
+   Manual skips, including custom notes and legacy skip events, remain protected. Explicit re-evaluation may update
+   their score but does not enqueue them; use Approve to reverse your decision.
 5. **Apply, best match first**, within the run/day limits. The resume is chosen per job
    (frontend / frontend+AI / full-stack). The portal flow is used where the portal is the application
    (Naukri chatbot, LinkedIn Easy Apply, Instahyre); anything else continues on the company's site.
@@ -130,9 +104,12 @@ refreshes and applies to every run. It replaces `profile.json → search.posted_
 * **What counts as the posting date**: the portal's own date on the job page (schema.org `datePosted`), else the
   listing's relative label ("2 hours ago", "3+ weeks ago") counted from the moment it was read. Never when the
   assistant found, imported or last updated the job. A label with "+" is a lower bound ("3+ weeks ago" = at least
-  21 days, possibly months). Portals round labels down, so a label is precise only to its unit ("1 week ago" = 7 to
-  13 days, "2 days ago" = 48 to 71 hours): a job whose possible dates straddle the window's edge counts as unknown. A date without a time is a calendar day in this machine's time zone ("the last 7 days" =
-  today and the 7 days before it); ambiguous dates ("05/06/2026") and dates in the future are not believed.
+  21 days, possibly months). The parser treats relative units as rounded down ("1 week ago" = 7 to 13 days,
+  "2 days ago" = 48 to 71 hours); a job whose possible dates straddle the window's edge counts as unknown.
+  Every last-N-days choice is a rolling N × 24-hour window. A date without a time represents the entire local day:
+  if that day crosses the cutoff, its age is unknown. "Today" and "Yesterday" mean their local calendar days.
+  Ambiguous dates ("05/06/2026") and future timestamps are not believed. Portal label rounding still needs live
+  verification when a permitted workflow is available; a structured posting timestamp provides better evidence.
 * **Where it is applied**: the portal's own "posted within" search filter (where one exists), every listing before it
   is evaluated (too old → `SKIPPED` with the date, not even opened for matching), the queue right before each
   application (a job queued weeks ago is checked again), re-evaluation (`make reevaluate`), and the last check
@@ -244,7 +221,9 @@ Instahyre, known ATS forms and company sites. For each question it:
    "Date of birth (DD/MM/YYYY)" and "Reason for change" answers "Why are you looking for a job change?".
    Saved answers are only ever written from what you typed - never from a generated or guessed answer - and can
    be corrected or deleted under *Settings → Saved answers*. A fact in your profile always wins over a saved
-   answer.
+   answer. Skill facts use semantic keys: Java is never reused for JavaScript, and experience answers in
+   months are converted through a canonical years value.
+   Consent defaults to employer scope; a legacy global agreement does not authorize a different employer's terms.
 5. **Written answers** (why this role / company, why hire you, strengths, experience with X, current
    responsibilities, a project, career goals, cover letter) are generated from your verified summary,
    highlights, work history and skills, emphasising what the job description asks for, sized to the field
@@ -252,6 +231,11 @@ Instahyre, known ATS forms and company sites. For each question it:
    when it is running; every draft is checked (no invented numbers, names, skills, employers; no technology
    credited to the wrong employer; no "led/managed" unless your profile says so) and replaced by a
    deterministic profile-based answer if it fails.
+   After a generated answer passes grounding checks and the form accepts it, a separate local cache may reuse it
+   for the same profile, job, question, field constraints and page context. Source, confidence and grounding remain
+   attached. These entries never become user-verified facts, expire within a day, and miss after profile/context
+   changes. The new form is checked again. Run counters distinguish automatically answered questions, user answers,
+   saved-answer reuse and generated-answer reuse; accepted questions count once per application in that run.
 6. **Asks you** only when nothing above can answer truthfully: visas / work permits, ID numbers, date of birth,
    age, hometown, unknown employers, achievements your profile does not state, interview slots, legal
    declarations, amounts in another currency, in-hand monthly pay, contradictions in your profile. The local
@@ -339,7 +323,7 @@ Optional fields left empty are simply asked about (once) when a form requires th
 | `PJA_NAVIGATOR_ENABLED` / `PJA_NAVIGATOR_USE_AI` | `true` / `true` | generic company-site agent / AI fallback |
 | `PJA_NAVIGATOR_MAX_STEPS` / `PJA_NAVIGATOR_MAX_MINUTES` | `45` / `15` | per-application budget |
 | `PJA_ATS_ACCOUNT_PASSWORD` | empty | password for employer career-site accounts (use one only for job sites) |
-| `PJA_ATS_CREATE_ACCOUNTS` | `true` | allow creating those accounts (never in Dry Run) |
+| `PJA_ATS_CREATE_ACCOUNTS` | `false` | explicit opt-in for creating employer accounts (never in Dry Run); existing sign-ins work independently |
 | `PJA_RECONSIDER_SKIPPED` | `true` | at the start of a run, look again at recent jobs skipped under older preferences (`python -m app.cli reevaluate --skipped --dry` previews it) |
 | `PJA_SITE_LOGIN_KEYCHAIN` | `true` | look up sign-ins stored per site in the macOS Keychain (`make site-login SITE=...`) before the general password |
 | `PJA_GOOGLE_SIGNIN` | `true` | open a career site's "Sign in with Google" and wait for you on Google's page (the assistant types nothing there) |
@@ -364,7 +348,8 @@ Search, matching and limits live in `profile.json → search / matching / job_pr
   posting date / duplicates), *decided by* (rules / rules + AI), and the rule behind each group with jobs to open;
   the queue's own outcomes (old queued jobs set aside) separately; *Audit the skips* judges the run's skips again with
   today's rules (read-only) and counts possible false skips.
-* **Dashboard**: jobs found, relevant, applications, skipped, failed, *needs your attention*, queued,
+* **Dashboard**: all-time totals for jobs found, relevant, applications, skipped, failed, *needs your attention*, queued;
+  the skipped total separates matching skips, date exclusions, manual skips and duplicates;
   today/this week; Start / Pause / Resume / Stop; mode, portals and **Job recency**; the **Now** panel (current job, phase,
   current application step, page); live activity; recent applications; run history.
 * **Needs you**: live questions to answer, approvals, *Should I apply?* decisions, parked jobs (Open / Retry /
@@ -409,7 +394,9 @@ cd backend && .venv/bin/python -m app.cli answer "What is your notice period?"
 
 ## 11. Tests
 
-`make test` runs 1335 backend tests (last run, 2026-10-14: 1335 passed; ~47 min in one session - never run two sessions at once, and never beside a real run) and `make test-web` 63 dashboard tests: the unit suite, the security suite and the browser suite (headless Chromium against local mock portals,
+`make test` runs the backend suite and `make test-web` runs TypeScript checks plus the dashboard tests.
+Run one backend suite at a time, with a dedicated `--basetemp` directory for long browser sessions, and never alongside
+a live application run. Coverage includes: the unit suite, the security suite and the browser suite (headless Chromium against local mock portals,
 ATS pages and 16 mock company career sites reproducing real-world situations: cookie banners, multi-step
 SPA forms, guest-vs-sign-in, login walls, account creation with email verification, popups, iframe
 forms, inline CAPTCHA, closed/unavailable jobs, already-applied pages, email-only applications,
@@ -451,9 +438,12 @@ applying with the remaining jobs queued. A stop or pause never lands between the
 * Sites that require an account (Accenture, Workday tenants, SuccessFactors…) need either
   `PJA_ATS_ACCOUNT_PASSWORD` or you signing in; email verification is always yours.
 * Very custom widgets (date pickers, multi-select tag inputs, drag-and-drop-only uploads) may need you.
-* Small local models are slow (~5–10 s per call) and conservative; rules decide most cases, the model is a fallback.
+* Model latency and availability depend on local memory. Ollama is the only implemented provider; no ChatGPT/API
+  provider or paid fallback is wired into this application. A connection in another app does not configure this runtime.
 * Email-only applications are reported, not sent.
-* Automated applying may conflict with a site's terms of use; keep limits modest and prefer Review Mode at first.
+* Live portal automation requires a permitted workflow. The December audit campaign made zero submissions: the user
+  confirmed there was no written automation permission, and LinkedIn's published terms prohibit unauthorized bots.
+  Local fixture results and historical database confirmations do not establish current live-portal permission or success.
 
 ## 13. Extending
 
@@ -504,3 +494,29 @@ sure only *you, on this machine* can reach it, and that your data never leaves i
 
 **Not covered** - anything running under your own macOS account can read these files (use FileVault for disk
 encryption at rest); the database itself is not encrypted; there is no multi-user access control.
+
+## December 2026 reliability audit
+
+The audit corrected rolling posting-date boundaries, uncertain-date filtering, stale dashboard responses,
+unsafe answer similarity and experience-unit corrections, manual-skip protection, expired application statuses,
+agent locking, malformed Ollama envelopes and recovery after temporary AI unavailability. An interrupted submit
+with a persisted marker is parked for verification. Date-only deadlines last through the end of their local day.
+Account creation defaults to off; recognized material legal/employment commitments require an explicit answer.
+Resume uploads preserve different documents sharing a filename and roll back a new file if the profile write fails.
+
+A new `generated_answers` table stores accepted generated text separately from saved facts. Startup conditionally
+repairs the old `EXPIRED` job / `APPLYING` application inconsistency after a SQLite backup, only when nothing was
+submitted or confirmed. Potentially sent records remain untouched for verification. No profile facts are inferred
+or changed by this repair. Next.js was updated to 16.5.0 for published security fixes.
+
+Read-only historical replay (identifiers and aggregate metrics only):
+
+```bash
+PYTHONPATH=backend backend/.venv/bin/python scripts/audit_snapshot.py \
+  --database data/audit-2026-12-06/baseline.db \
+  --output data/audit-2026-12-06/replay --at 2026-12-06T06:30:00
+```
+
+The private audit snapshot, metrics, skip replay, database-repair ledger and campaign ledger live under
+`data/audit-2026-12-06/` (ignored by Git). Replayed matches are candidates for investigation, not labelled proof
+of false skips. Historical confirmation flags are separate from this campaign's zero new confirmations.

@@ -14,7 +14,7 @@ const STAT_CARDS: { key: string; label: string; href: string }[] = [
   { key: "jobs_discovered", label: "Jobs discovered", href: "/jobs?posted=any" },
   { key: "relevant_jobs", label: "Relevant jobs", href: "/jobs?decision=APPLY&posted=any" },
   { key: "applications", label: "Applications", href: "/jobs?status=APPLIED&posted=any" },
-  { key: "skipped", label: "Skipped", href: "/jobs?status=SKIPPED,DUPLICATE&posted=any" },
+  { key: "skipped", label: "Skipped + duplicates", href: "/jobs?status=SKIPPED,DUPLICATE&posted=any" },
   { key: "failed", label: "Failed", href: "/jobs?status=FAILED&posted=any" },
   { key: "manual_action_required", label: "Needs your attention", href: "/review" },
   { key: "queued", label: "Queued to apply", href: "/jobs?status=QUEUED&sort=score&posted=any" },
@@ -75,11 +75,15 @@ export default function DashboardPage() {
 
       <GateBanner agent={agent.data} onChange={refreshAll} />
 
+      <p className="small muted">All-time totals. Open a run for its discovery, matching and posting-date breakdown.</p>
       <div className="stats">
         {STAT_CARDS.map((c) => (
           <Link key={c.key} href={c.href} className="stat">
             <div className="label">{c.label}</div>
             <div className="value">{s ? s[c.key] ?? 0 : "…"}</div>
+            {c.key === "skipped" && s?.matching_skipped !== undefined && (
+              <div className="small muted">{s.matching_skipped} matching · {s.date_excluded ?? 0} date exclusions · {s.manually_skipped ?? 0} manual · {s.duplicates ?? 0} duplicates</div>
+            )}
           </Link>
         ))}
       </div>

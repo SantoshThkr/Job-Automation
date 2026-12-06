@@ -144,6 +144,11 @@ async def test_creates_account_then_waits_for_email_verification(engine, site_se
     from app.config import get_settings
 
     monkeypatch.setattr(get_settings(), "ats_account_password", "Correct-Horse-1")
+    monkeypatch.setattr(get_settings(), "ats_create_accounts", True)  # explicit authorization for this synthetic flow
+    from app.profile import CustomAnswer
+
+    profile = profile.model_copy(deep=True)
+    profile.custom_answers.append(CustomAnswer(pattern="privacy policy and terms and conditions", answer="Yes"))
 
     async def user_verifies(page):
         await page.goto(page.url.rsplit("/", 1)[0] + "/form.html")

@@ -141,6 +141,7 @@ def set_status(s: Session, job: Job, status: JobStatus | str, reason: str = "") 
     if job.application is not None and status in {
         JobStatus.APPLYING, JobStatus.AWAITING_APPROVAL, JobStatus.APPLIED, JobStatus.DRY_RUN,
         JobStatus.MANUAL_ACTION_REQUIRED, JobStatus.FAILED, JobStatus.ALREADY_APPLIED, JobStatus.SKIPPED,
+        JobStatus.EXPIRED,
     }:
         job.application.status = str(status)
 
@@ -244,6 +245,39 @@ def _applies(row: AnswerMemory, company: str, portal: str, job_key: str) -> bool
     return scope in {"global", "category"}  # (a wording-independent key is a general answer)
 
 
+def quarantine_memory(s: Session, row: AnswerMemory, reason: str) -> None:
+    """Keep the original value and an immutable snapshot; exclude it from future reuse."""
+    if row.status == "quarantined":
+        return
+    _snapshot_memory(s, row, reason)
+    row.status, row.quarantine_reason = "quarantined", reason
+
+
+def _snapshot_memory(s: Session, row: AnswerMemory, reason: str) -> None:
+    from app.models import AnswerMemoryRevision
+    if row.id is None:
+        s.flush()
+    s.add(AnswerMemoryRevision(memory_id=row.id, reason=reason,
+          payload={c.name: (v.isoformat() if isinstance(v, datetime) else v)
+                   for c in row.__table__.columns if (v := getattr(row, c.name)) is not None}))
+
+
+def quarantine_invalid_memory(s: Session) -> list[int]:
+    from app.answers.memory_policy import invalid_reason, consent_question
+    from app.answers.answerer import canonical_key
+    quarantined = []
+    for row in s.scalars(select(AnswerMemory)):
+        reason = invalid_reason(row.question, row.answer)
+        if row.scope == "category" and canonical_key(row.question) != row.normalized_question:
+            reason = reason or "legacy fact key conflicts with question identity"
+        if consent_question(row.question) and (row.scope not in {"company", "job"} or not row.company):
+            reason = reason or "consent requires an explicit employer/job scope"
+        if reason and row.status != "quarantined":
+            quarantine_memory(s, row, reason)
+            quarantined.append(row.id)
+    return quarantined
+
+
 def lookup_memory(s: Session, normalized_question: str, *, company: str | None = None, portal: str = "",
                   title: str = "", count_use: bool = True):
     """Your saved answer for this question: exact wording first, then a close paraphrase (same meaning).
@@ -263,6 +297,19 @@ def lookup_memory(s: Session, normalized_question: str, *, company: str | None =
     if not rows and len(normalized_question) >= 12:
         best, best_score = None, 0
         for cand in s.scalars(select(AnswerMemory).where(plain)):
+            # Similar wording is not equivalent meaning: Java and JavaScript, or current and expected salary,
+            # can have almost identical token scores. Known facts must have the same semantic key.
+            from app.answers.answerer import canonical_key
+            from app.answers.intent import classify
+
+            key, candidate_key = canonical_key(normalized_question), canonical_key(cand.normalized_question)
+            if key != candidate_key or (key is None and
+                    classify(normalized_question).category != classify(cand.normalized_question).category):
+                continue
+            if key is None:  # unknown semantics cannot be established by edit distance alone
+                continue
+            if key.startswith("skill years: "):
+                continue  # the keyed answerer converts years/months; fuzzy raw text would bypass that conversion
             score = fuzz.token_set_ratio(normalized_question, cand.normalized_question)
             lengths = sorted([len(normalized_question), len(cand.normalized_question)])
             if score > best_score and lengths[0] / max(lengths[1], 1) >= 0.6:
@@ -272,11 +319,27 @@ def lookup_memory(s: Session, normalized_question: str, *, company: str | None =
                 AnswerMemory.normalized_question == best.normalized_question, plain)))
     if not rows:
         return None
+    from app.answers.memory_policy import invalid_reason, usable
+    valid = []
+    for row in rows:
+        reason = invalid_reason(row.question, row.answer)
+        from app.answers.answerer import canonical_key
+        if row.scope == "category" and canonical_key(row.question) != row.normalized_question:
+            reason = reason or "legacy fact key conflicts with question identity"
+        if reason:
+            quarantine_memory(s, row, reason)
+        if usable(row.question, row.answer, status=row.status or "active", updated_at=row.updated_at,
+                  expires_at=row.expires_at, category=row.category or ""):
+            valid.append(row)
+    rows = valid
+    if not rows:
+        return None
     rows.sort(key=lambda r: _SPECIFICITY.get(r.scope or "global", 3))
 
     def hit(r: AnswerMemory):
         return MemoryHit(answer=r.answer, question=r.question, scope=r.scope or "global", company=r.company or "",
-                         portal=r.portal or "", job_key=r.job_key or "")
+                         portal=r.portal or "", job_key=r.job_key or "", status=r.status or "active",
+                         updated_at=r.updated_at, expires_at=r.expires_at, provenance=r.provenance or {})
 
     if company is None:
         return hit(rows[0]) if len(rows) == 1 else [hit(r) for r in rows]
@@ -314,20 +377,40 @@ def remember_answer(s: Session, question: str, answer: str, *, category: str = "
     row = _upsert_memory(s, nq, question, answer, scope=scope,
                          company=_norm_company(company) if scope in {"company", "job"} else "",
                          portal=portal if scope == "portal" else "", job_key=title_key(title) if scope == "job" else "")
+    from app.answers.memory_policy import consent_question, invalid_reason, lifetime, value_kind
     row.category = category
+    row.fact_kind = value_kind(question, category)
+    row.provenance = {"source": "user", "question": question, "portal": portal,
+                      "company": _norm_company(company), "confirmed_at": utcnow().isoformat()}
+    ttl = lifetime(question, category)
+    row.expires_at = utcnow() + ttl if ttl else None
+    reason = invalid_reason(question, answer)
+    if consent_question(question) and (scope not in {"company", "job"} or not _norm_company(company)):
+        reason = "consent requires an explicit employer/job scope"
+    if reason:
+        quarantine_memory(s, row, reason)
+        if scope == "global" and (key := canonical_key(question)):
+            old_key = s.scalar(select(AnswerMemory).where(AnswerMemory.normalized_question == key,
+                                                         AnswerMemory.scope == "category"))
+            if old_key is not None and old_key.question == question:
+                quarantine_memory(s, old_key, "source answer is quarantined")
+        return row
     key = canonical_key(question)
     if key and scope == "global":
         value = answer
         if key.startswith("skill years: "):
-            if not re.search(r"\d", answer or ""):
-                value = ""
-            else:
-                months = re.search(r"\bmonths?\b", question, re.I) and not re.search(r"years?\s+and\s+months", question, re.I)
-                num = float(re.search(r"\d+(?:\.\d+)?", answer).group(0))
-                value = f"{(round(num / 12, 1) if months else num):g}"
+            from app.answers.memory_policy import exact_years
+            years = exact_years(answer, question)
+            value = f"{years:g}" if years is not None else ""
+            if years is None:
+                old_key = s.scalar(select(AnswerMemory).where(AnswerMemory.normalized_question == key,
+                                                             AnswerMemory.scope == "category"))
+                if old_key is not None:
+                    quarantine_memory(s, old_key, "exact tenure replaced with a range or unresolved duration")
         if value:
             krow = _upsert_memory(s, key, question, value, scope="category")
             krow.category = "EXPERIENCE" if key.startswith("skill years: ") else category
+            krow.fact_kind, krow.expires_at, krow.provenance = row.fact_kind, row.expires_at, row.provenance
     s.flush()
     return row
 
@@ -337,20 +420,8 @@ def update_memory(s: Session, row: AnswerMemory, answer: str) -> AnswerMemory:
     (the row itself and its wording-independent key)."""
     from app.answers.answerer import canonical_key
 
-    old = row.answer
-    row.answer = answer
-    if (row.scope or "global") == "global" and (key := canonical_key(row.question)):
-        krow = s.scalar(select(AnswerMemory).where(AnswerMemory.normalized_question == key,
-                                                   AnswerMemory.scope == "category"))
-        if krow is not None and (krow.question == row.question or krow.answer == old):
-            if key.startswith("skill years: "):
-                m = re.search(r"\d+(?:\.\d+)?", answer or "")
-                if m:
-                    krow.answer = f"{float(m.group(0)):g}"
-            else:
-                krow.answer = answer
-    s.flush()
-    return row
+    return remember_answer(s, row.question, answer, category=row.category or "", company=row.company or "",
+                           portal=row.portal or "", title=row.job_key or "", scope=row.scope or "global")
 
 
 def forget_memory(s: Session, row: AnswerMemory) -> None:
@@ -376,7 +447,10 @@ def _upsert_memory(s: Session, nq: str, question: str, answer: str, *, scope: st
                            portal=portal, job_key=job_key)
         s.add(row)
     else:
+        _snapshot_memory(s, row, "user corrected saved answer")
         row.answer, row.question = answer, question
+        row.status, row.quarantine_reason = "active", ""
+        row.updated_at = utcnow()
     return row
 
 

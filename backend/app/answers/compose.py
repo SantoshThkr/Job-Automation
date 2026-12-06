@@ -208,7 +208,12 @@ class Composer:
         skill = skills[0]
         if not self.k.has_skill(skill):
             return None  # you have not listed it: only you can say whether you know it
+        if skill in {"Python", "FastAPI", "RAG", "LangChain", "AI Agents", "Qdrant", "OpenAI API"} and any(
+                skill in f.skills for f in self.k.project_facts()):
+            return self._project(q, job, b, skills)
         yrs, ysrc = self.k.skill_years(skill)
+        if not any(key.startswith("skills.years") for key in ysrc):
+            yrs, ysrc = None, []
         roles = self.k.roles_using(skill)
         src = list(ysrc) or ["skills.primary"]
         depth = "hands-on experience" if roles else "experience"  # no dated role: do not overstate it
@@ -250,8 +255,8 @@ class Composer:
         if not years and not roles:
             return None
         title = self.k.profile.professional.current_title
-        s = [f"I have {years} of professional experience" + (f", currently as {title}" if title else "") + "."
-             if years else f"I currently work as {title}."]
+        s = [f"I have {years} of professional experience" + (f", including work as {title}" if title else "") + "."
+             if years else f"My experience includes work as {title}."]
         src = ys + (["professional.current_title"] if title else [])
         if b.size != "short":
             names = _join([w.company for _, w in roles[:3]])
@@ -281,7 +286,18 @@ class Composer:
         if not facts:
             return None
         jd_rank = self.k.relevant_facts(job, {f.kind for f in facts}, limit=10)
-        best = next((f for f in jd_rank if f in facts), facts[0])
+        from app.answers.intent import question_skills
+        focus = set(question_skills(q))
+        ranked = [f for f in jd_rank if f in facts]
+        best = max(ranked or facts, key=lambda f: len(f.skills & focus))
+        if best.kind == "resume_project":
+            claim = self.k.resume_projects[best.key]
+            sentences = first_person_sentences(claim["text"], False)
+            if sentences:
+                context = "my personal project " if "personal" in claim.get("context", "").lower() else ""
+                sentences[0] = f"On {context}{claim['name']}, " + sentences[0]
+            return Composed(_fit(sentences, b), [best.key], 0.84,
+                            note="from candidate-supplied resume project; no tenure inferred")
         if best.kind == "project":
             idx = int(re.search(r"\[(\d+)\]", best.key).group(1))
             pj = self.k.profile.projects[idx]

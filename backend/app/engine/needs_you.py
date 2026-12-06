@@ -88,11 +88,13 @@ def saved_answer(db: Session, question: str, *, company: str = "", portal: str =
     nq = normalize_question(question)
     hit: MemoryHit | None = lookup_memory(db, nq, company=company, portal=portal, title=title, count_use=False)
     if hit is None and (key := canonical_key(question)):
-        row = db.scalar(select(AnswerMemory).where(AnswerMemory.normalized_question == key,
-                                                   AnswerMemory.scope == "category"))
-        if row is not None and row.answer:
-            return SavedAnswer(row.answer, "category")
-    return SavedAnswer(hit.answer, hit.scope) if hit is not None else None
+        hit = lookup_memory(db, key, company=company, portal=portal, title=title, count_use=False)
+    if hit is None:
+        return None
+    from app.answers.answerer import consent_commitment
+    if consent_commitment(question) and hit.scope not in {"company", "job"}:
+        return None
+    return SavedAnswer(hit.answer, hit.scope)
 
 
 def _profile_check(answerer: Answerer, qa: QuestionAnswer, job: Job) -> dict[str, Any]:
@@ -213,10 +215,11 @@ def blocking_questions_answered(db: Session, job: Job, answerer: Answerer | None
     pending = pending_questions(job)
     if not pending:
         return False
-    answerer = answerer or Answerer(get_profile_store().load(), None)
+    from app.engine.recorder import lookup_memory
+    def lookup(key, company, portal, title):
+        return lookup_memory(db, key, company=company, portal=portal, title=title, count_use=False)
+    answerer = answerer or Answerer(get_profile_store().load(), None, memory_lookup=lookup)
     for qa in pending:
-        if saved_answer(db, qa.question, company=job.company, portal=job.portal, title=job.title) is not None:
-            continue
         if not _profile_check(answerer, qa, job)["profile_can_answer"]:
             return False
     return True

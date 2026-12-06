@@ -55,12 +55,21 @@ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
         Application.status == JobStatus.APPLIED, Application.applied_at >= week)) or 0
     manual = sum(by_status.get(s, 0) for s in (JobStatus.MANUAL_ACTION_REQUIRED, JobStatus.REVIEW_PENDING,
                                                  JobStatus.AWAITING_APPROVAL))
+    user_skip = or_(Job.status_reason.ilike("Skipped by you%"), Job.status_reason.ilike("Rejected by you%"),
+                    Job.events.any(ApplicationEvent.type == "user_skipped"))
+    manual_skips = count(Job.status == JobStatus.SKIPPED, user_skip)
+    date_excluded = count(Job.status == JobStatus.SKIPPED, ~user_skip,
+                          Job.match_details["recency_skip"].as_string().is_not(None))
     return {
         "jobs_discovered": count(),
         "relevant_jobs": count(or_(Job.decision == Decision.APPLY, Job.status == JobStatus.QUEUED,
                                    Job.application.has())),
         "applications": by_status.get(JobStatus.APPLIED, 0),
         "skipped": by_status.get(JobStatus.SKIPPED, 0) + by_status.get(JobStatus.DUPLICATE, 0),
+        "matching_skipped": by_status.get(JobStatus.SKIPPED, 0) - manual_skips - date_excluded,
+        "date_excluded": date_excluded,
+        "manually_skipped": manual_skips,
+        "duplicates": by_status.get(JobStatus.DUPLICATE, 0),
         "failed": by_status.get(JobStatus.FAILED, 0),
         "manual_action_required": manual,
         "dry_run": by_status.get(JobStatus.DRY_RUN, 0),

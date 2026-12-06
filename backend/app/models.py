@@ -246,9 +246,39 @@ class AnswerMemory(Base):
     # for job-scoped answers: the job's title key (a database default too: a dashboard still running the previous
     # version writes rows without this column)
     job_key: Mapped[str] = mapped_column(String(255), default="", server_default="")
+    status: Mapped[str] = mapped_column(String(16), default="active", server_default="active")
+    quarantine_reason: Mapped[str] = mapped_column(Text, default="", server_default="")
+    fact_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    provenance: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     times_used: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AnswerMemoryRevision(Base):
+    """Immutable snapshots before correction/quarantine; never used to answer a question."""
+
+    __tablename__ = "answer_memory_revisions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    memory_id: Mapped[int] = mapped_column(Integer, index=True)
+    reason: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class GeneratedAnswer(Base):
+    """Accepted generated answers, scoped to an exact profile/question/job context; never candidate fact memory."""
+
+    __tablename__ = "generated_answers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    context_key: Mapped[str] = mapped_column(String(64), unique=True)
+    profile_rev: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    times_used: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
 
 
 class Run(Base):

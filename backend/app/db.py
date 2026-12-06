@@ -96,13 +96,33 @@ def init_db() -> None:
     _migrate_answer_memory_scopes(engine)
     Base.metadata.create_all(engine)
     _apply_lightweight_migrations(engine)
+    _reconcile_expired_applications(engine)
     _backfill_posted_dates(engine)
     _backfill_posted_precision(engine)
     with session_scope() as s:
         models.AgentState.get(s)
+        from app.engine.recorder import quarantine_invalid_memory
+        quarantine_invalid_memory(s)
 
 
 _IDENTIFIER = __import__("re").compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+
+
+def _reconcile_expired_applications(engine: Engine) -> None:
+    """Repair the old set_status(EXPIRED) omission without touching any submission evidence.
+
+    Only stale in-progress application rows on already-expired jobs qualify. Potentially sent applications
+    remain untouched for verification. Back up before the first repair, then update conditionally/idempotently.
+    """
+    predicate = ("status = 'APPLYING' AND COALESCE(submit_attempted, 0) = 0 AND COALESCE(confirmed, 0) = 0 "
+                 "AND job_id IN (SELECT id FROM jobs WHERE status = 'EXPIRED')")
+    with engine.connect() as conn:
+        count = conn.execute(text(f"SELECT COUNT(*) FROM applications WHERE {predicate}")).scalar_one()
+    if not count:
+        return
+    _backup_sqlite(engine, "before-expired-status-repair")
+    with engine.begin() as conn:
+        conn.execute(text(f"UPDATE applications SET status = 'EXPIRED' WHERE {predicate}"))
 
 
 def _migrate_answer_memory_scopes(engine: Engine) -> None:
@@ -206,13 +226,15 @@ def _backup_sqlite(engine: Engine, label: str) -> None:
     os.chmod(dest, 0o600)
 
 
-def _apply_lightweight_migrations(engine: Engine) -> None:
+def _apply_lightweight_migrations(engine: Engine, *, tables: set[str] | None = None) -> None:
     """Add columns introduced after a database was first created (SQLite-friendly)."""
     from app import models  # noqa: F401
 
     insp = inspect(engine)
     with engine.begin() as conn:
         for table in Base.metadata.sorted_tables:
+            if tables is not None and table.name not in tables:
+                continue
             if not insp.has_table(table.name):
                 continue
             existing = {c["name"] for c in insp.get_columns(table.name)}

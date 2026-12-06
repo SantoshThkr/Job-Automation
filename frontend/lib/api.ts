@@ -4,6 +4,10 @@ export type Mode = "dry_run" | "review" | "auto";
 export type Portal = "naukri" | "linkedin" | "instahyre";
 
 export interface Stats {
+  matching_skipped?: number;
+  date_excluded?: number;
+  manually_skipped?: number;
+  duplicates?: number;
   jobs_discovered: number;
   relevant_jobs: number;
   applications: number;

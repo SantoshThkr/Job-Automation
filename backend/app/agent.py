@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
 import signal
@@ -32,8 +33,18 @@ class AgentLock:
 
     def __init__(self) -> None:
         self.path = get_settings().data_path / "agent.lock"
+        self._guard = None
 
     def acquire(self) -> bool:
+        if self._guard is not None:
+            return False
+        # Keep a stable inode: unlinking the file used for flock lets two contenders lock different inodes.
+        guard = open(self.path.with_suffix(".lock.guard"), "a+")
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            guard.close()
+            return False
         if self.path.exists():
             try:
                 pid = int(self.path.read_text().strip() or 0)
@@ -42,16 +53,29 @@ class AgentLock:
             if pid and pid != os.getpid():
                 try:
                     os.kill(pid, 0)
+                    guard.close()
                     return False  # another live agent
-                except OSError:
+                except ProcessLookupError:
                     pass  # stale lock
-        self.path.write_text(str(os.getpid()))
+                except PermissionError:
+                    guard.close()
+                    return False  # a process we cannot inspect is not proof of a stale lock
+        try:
+            self.path.write_text(str(os.getpid()))
+        except BaseException:
+            guard.close()
+            raise
+        self._guard = guard
         return True
 
     def release(self) -> None:
+        if self._guard is None:
+            return
         with contextlib.suppress(OSError):
             if self.path.exists() and self.path.read_text().strip() == str(os.getpid()):
                 self.path.unlink()
+        self._guard.close()
+        self._guard = None
 
 
 async def _heartbeat(control: AgentControl) -> None:

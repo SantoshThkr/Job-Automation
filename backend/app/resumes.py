@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import hashlib
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -129,8 +131,11 @@ def save_uploaded_resume(store: ProfileStore, filename: str, content: bytes, res
     target = resumes_dir / _safe_filename(filename)
     if target.resolve().parent != resumes_dir.resolve():
         raise ValueError("Invalid file name")
-    target.write_bytes(content)
-    target.chmod(0o600)
+    # Different variants often arrive as "resume.pdf". Never overwrite a document still referenced by another
+    # variant or an application record. Retain the readable name for the first upload and version collisions.
+    if target.exists() and target.read_bytes() != content:
+        digest = hashlib.sha256(content).hexdigest()[:16]
+        target = target.with_name(f"{target.stem}-{resume_id}-{digest}{target.suffix}")
     try:
         rel = str(target.relative_to(PROJECT_ROOT))
     except ValueError:
@@ -144,5 +149,21 @@ def save_uploaded_resume(store: ProfileStore, filename: str, content: bytes, res
     entry = {"id": resume_id, "path": rel, "label": label or resume_id, "tags": tags or [],
              "default": make_default or not resumes}
     resumes.append(entry)
-    store.update_sections({"resumes": resumes})
+    Profile.model_validate({**raw, "resumes": resumes})  # validate before creating any file
+    created = False
+    try:
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if target.read_bytes() != content:
+                raise ValueError("Resume file changed during upload; retry with a different filename") from None
+        else:
+            created = True
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+        store.update_sections({"resumes": resumes})
+    except Exception:
+        if created:
+            target.unlink(missing_ok=True)
+        raise
     return ResumeEntry.model_validate(entry)

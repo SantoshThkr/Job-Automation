@@ -169,6 +169,7 @@ class Orchestrator:
         self.search_only = False  # find and evaluate only: the queue is left as it is (for reviewing a portal's yield)
         self.seen_this_run: set[tuple[str, str]] = set()  # (portal, listing id): unique listings of this run
         self.window: Window = Window()  # job recency, read from the dashboard's choice at the start of every run
+        self._counted_answers: set[int] = set()
 
     # ------------------------------------------------------------ helpers
     def _event(self, job_id: int | None, type_: str, message: str, *, level: str = "info",
@@ -232,6 +233,7 @@ class Orchestrator:
         self.logged_out = {}  # a new run tries every portal again (you may have logged in meanwhile)
         self.broke_this_run = set()
         self.seen_this_run = set()
+        self._counted_answers = set()
         with session_scope() as s:
             run = Run(mode=self.mode.value, portals=portals)
             s.add(run)
@@ -971,9 +973,24 @@ class Orchestrator:
         async def log_event(type_: str, message: str, level: str = "info", data: dict | None = None) -> None:
             self._event(job_id, type_, message, level=level, application_id=app_id, **(data or {}))
 
+        from app.answers.cache import VerifiedAnswerCache
+
+        answer_cache = VerifiedAnswerCache(profile)
+
         async def on_answer(_f: FormField | None, q: QuestionContext, a: Answer) -> None:
             with session_scope() as s:
-                record_answer(s, app_id, q, a)
+                recorded = record_answer(s, app_id, q, a)
+            if a.verified is True and a.value and not a.needs_review and recorded.id not in self._counted_answers:
+                self._counted_answers.add(recorded.id)
+                self.stats["questions_answered_by_user" if a.source == "user" else "questions_answered_automatically"] += 1
+                if a.source == "memory":
+                    self.stats["saved_answer_reuse"] += 1
+                if a.note.startswith("Reused accepted"):
+                    self.stats["generated_answer_reuse"] += 1
+            try:
+                answer_cache.save(q, a)
+            except Exception as exc:  # cache failure cannot invalidate a successful form interaction
+                log.warning("Could not cache an accepted generated answer (%s)", exc.__class__.__name__)
 
         async def on_submit() -> None:
             with session_scope() as s:
@@ -1008,7 +1025,7 @@ class Orchestrator:
         blockers = [i.message for i in blocking_issues(profile)]
         ctx = ApplyContext(
             engine=self.engine, profile=profile,
-            answerer=Answerer(profile, self.assistant, memory_lookup=memory_lookup_fn()),
+            answerer=Answerer(profile, self.assistant, memory_lookup=memory_lookup_fn(), answer_cache=answer_cache),
             mode=self.mode, job=posting, resume_path=resume.absolute_path if resume else None,
             gate=DBHumanGate(self.control, job_id, app_id), log_event=log_event, record_answer=on_answer,
             on_submit_attempt=on_submit, submit_blockers=blockers, on_step=on_step, remember=remember,
@@ -1295,6 +1312,17 @@ class Orchestrator:
             assert job is not None and app is not None
             if app.confirmed and status != JobStatus.APPLIED:
                 return  # a manual confirmation recorded while the form was open takes precedence
+            if ((app.submit_attempted or result.submit_attempted) and not result.nothing_sent
+                    and status not in {JobStatus.APPLIED, JobStatus.ALREADY_APPLIED}
+                    and result.verification != "failed"):
+                # An exception or portal limit after the persisted submit marker is an uncertain outcome,
+                # never an ordinary failure or a queued retry. Preserve the marker and require verification.
+                status = JobStatus.MANUAL_ACTION_REQUIRED
+                result.outcome = ApplyOutcome.MANUAL_ACTION_REQUIRED
+                result.submit_attempted = True
+                result.verification = "uncertain"
+                if not result.message.startswith("Submitted - confirmation not verified"):
+                    result.message = "Submitted - confirmation not verified: " + result.message
             app.finished_at = utcnow()
             app.ats_platform = result.ats or app.ats_platform
             app.final_url = result.external_url or app.final_url or job.url

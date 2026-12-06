@@ -35,6 +35,27 @@ def check_claims(text: str, k: CandidateKnowledge) -> list[str]:
     """Problems in a generated answer that the guard does not see (empty list = acceptable)."""
     problems: list[str] = []
     corpus = k.corpus().lower()
+    # A number elsewhere in a resume (e.g. five weeks to deliver a project) does not prove five years of tenure.
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+             "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    for match in re.finditer(r"\b(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)\+?\s+years?\b([^.;]*)", text, re.I):
+        amount = float(words.get(match[1].lower(), match[1]))
+        clause = match[2]
+        skills = question_skills(clause)
+        if re.search(r"front[ -]?end|professional|overall|software", clause, re.I):
+            allowed = {k.profile.professional.total_experience_years, k.profile.professional.relevant_experience_years}
+            if amount not in allowed:
+                problems.append("unverified professional/frontend tenure")
+        elif skills:
+            for skill in skills:
+                years, sources = k.skill_years(skill)
+                if years is None or amount != years or not any(s.startswith("skills.years") for s in sources):
+                    problems.append(f"unverified exact tenure for {skill}")
+    for sentence in re.split(r"(?<=[.!?;])\s+", text):
+        if re.search(r"\bI\s+(?:built|developed|implemented|used|worked\s+with)\b", sentence, re.I):
+            for skill in question_skills(sentence):
+                if skill not in _NEUTRAL_SKILLS and not k.has_skill(skill):
+                    problems.append(f"claims hands-on {skill} without candidate evidence")
     for m in _LEADERSHIP.finditer(text):
         word = m.group(1).lower().split()[0]
         stem = _STEM.get(word, word[:5])

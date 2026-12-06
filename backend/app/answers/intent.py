@@ -202,7 +202,20 @@ def question_skills(question: str) -> list[str]:
         found.append("React")  # "React hooks" / "Hooks" questions in React jobs
     if "JavaScript" in found and not re.search(r"javascript|java\s+script|\bes6|\bjs\b(?<!\.js)", question, re.I):
         found.remove("JavaScript")  # only matched the ".js" of Next.js / Node.js / React.js
-    return found
+    from app.answers.topics import precise_topics
+    precise = precise_topics(question)
+    if precise:
+        broad = set()
+        for topic in precise:
+            if topic in {"Claude Code", "Claude AI", "Claude (unspecified)", "GitHub Copilot", "Copilot (unspecified)", "ChatGPT", "Cursor", "Generative AI UI"}:
+                broad.add("Generative AI")
+            elif topic == "Full Stack Python":
+                broad.add("Python")
+            else:
+                broad.add(topic.rsplit(" ", 1)[0])
+        found = [s for s in found if s not in broad]
+        found += precise
+    return list(dict.fromkeys(found))
 
 
 def classify(question: str, *, field_type: str = "text", options: list[str] | None = None) -> Intent:
@@ -215,6 +228,9 @@ def classify(question: str, *, field_type: str = "text", options: list[str] | No
     textual = field_type in {"textarea", "contenteditable"}
     numeric = field_type == "number" or bool(options and any(re.search(r"\d", o) for o in options))
     narrative = textual or (bool(_NARRATIVE_SIGNAL.search(low)) and not numeric and not options)
+    if narrative and not options and re.search(r"(?:describe|tell\s+(?:me|us)|explain).{0,70}backend\s+(?:service|api)|"
+                                               r"describe.{0,60}(?:service|api).{0,50}coding\s+contribution", low):
+        return Intent(Category.PROJECT_EXPERIENCE, 0.95, skills, True, "specific backend project description")
     if not low:
         return Intent(Category.UNKNOWN, 0.0, skills, narrative)
 

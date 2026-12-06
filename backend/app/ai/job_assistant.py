@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Literal
@@ -42,7 +43,7 @@ class JobUnderstanding(BaseModel):
     def _clamp_int(cls, v):
         try:
             return max(0, min(100, int(round(float(v)))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("not a number") from None
 
     @field_validator("confidence", mode="before")
@@ -52,6 +53,8 @@ class JobUnderstanding(BaseModel):
             f = float(v)
         except (TypeError, ValueError):
             raise ValueError("not a number") from None
+        if not math.isfinite(f):
+            raise ValueError("confidence must be finite")
         if f > 1:  # model answered in percent
             f = f / 100
         return max(0.0, min(1.0, f))

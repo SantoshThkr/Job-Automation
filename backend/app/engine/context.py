@@ -102,8 +102,12 @@ class ApplyContext:
         await self.log_question(item.question, item.answer, filled=item.status in {"filled", "unresolved"},
                                 verified=item.verified, problem=item.note if item.status == "failed" else "")
         if self.record_answer is not None and item.answer.verified is not None:
-            q = QuestionContext(question=item.question, field_type=item.field.type, options=item.field.option_labels,
-                                required=item.field.required, job=self.job.to_job_input(), portal=self.portal)
+            # Preserve the actual context used to answer (length, transformed widget type, repeating section,
+            # page text). Reconstructing a smaller context here breaks scoped cache reuse after validation.
+            q = next((q for q, answer in reversed(self.answers_log) if answer is item.answer), None)
+            if q is None:
+                q = QuestionContext(question=item.question, field_type=item.field.type, options=item.field.option_labels,
+                                    required=item.field.required, job=self.job.to_job_input(), portal=self.portal)
             await self.record_answer(item.field, q, item.answer)
 
     async def log_question(self, question: str, ans: Answer, *, filled: bool, verified: bool | None,

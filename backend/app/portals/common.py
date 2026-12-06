@@ -93,7 +93,9 @@ _LD_DATES_JS = r"""() => {
 async def read_page_dates(page: Page, job) -> None:
     """The portal's own posting date and end date from the job page's structured data (schema.org JobPosting), when
     it has them - the reliable evidence (Naukri's "3+ weeks ago" was, on one page, 2026-06-25)."""
-    from app.matching.posting import parse_date
+    from datetime import timedelta
+
+    from app.matching.posting import parse_date, posting_bounds
     from app.matching.posting import utcnow as now_utc
 
     try:
@@ -102,8 +104,8 @@ async def read_page_dates(page: Page, job) -> None:
         return
     if posted := parse_date(str(found.get("datePosted") or ""), now=now_utc()):
         job.posted_at, job.posted_date_only = posted.at, posted.date_only
-    if end := parse_date(str(found.get("validThrough") or ""), now=now_utc().replace(year=now_utc().year + 5)):
-        job.valid_through = end.at
+    if end := parse_date(str(found.get("validThrough") or ""), now=now_utc() + timedelta(days=366 * 5)):
+        job.valid_through = posting_bounds(end)[1] if end.date_only else end.at
 
 
 async def first_text(page: Page, selectors: list[str], *, max_len: int = 20_000) -> str:

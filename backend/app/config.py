@@ -92,11 +92,11 @@ class Settings(BaseSettings):
     ai_enabled: bool = True
     ollama_url: str = "http://127.0.0.1:11434"  # (not "localhost": that may resolve to another server on ::1)
     ollama_model: str = "qwen3:4b"
-    ollama_timeout_s: float = 90.0
+    ollama_timeout_s: float = Field(default=90.0, gt=0, allow_inf_nan=False)
     # How long the model stays in memory after a request (it takes ~3 GB while loaded). Ollama's own default is
     # 5 minutes, which keeps it loaded for a whole run; a short value frees the memory between applications.
     ollama_keep_alive: str = "30s"
-    ai_min_confidence: float = 0.75
+    ai_min_confidence: float = Field(default=0.75, ge=0, le=1, allow_inf_nan=False)
     # Memory safety: before each application the run checks the Mac's memory state (pressure level, swap, free
     # disk). Under pressure the local AI is not loaded; when memory is exhausted the run waits this long for it to
     # recover and then stops, leaving the remaining jobs queued. false = never check.
@@ -134,7 +134,7 @@ class Settings(BaseSettings):
     # "Sign in with Google" on a career site: the assistant opens Google's own page and waits for you there (it
     # types nothing on it). false = such buttons are left alone, as before.
     google_signin: bool = True
-    ats_create_accounts: bool = True
+    ats_create_accounts: bool = False
 
     # Portal base URLs (overridable so adapters can run against local mock sites in tests)
     naukri_base_url: str = "https://www.naukri.com"

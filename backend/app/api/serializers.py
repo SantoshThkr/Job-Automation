@@ -193,6 +193,11 @@ def run_dict(run: Run) -> dict[str, Any]:
 
 
 def memory_dict(m: AnswerMemory) -> dict[str, Any]:
+    from app.answers.memory_policy import usable
     return {"id": m.id, "question": m.question, "answer": m.answer, "times_used": m.times_used,
             "updated_at": iso(m.updated_at), "scope": m.scope or "global", "company": m.company or "",
-            "portal": m.portal or "", "job": m.job_key or "", "category": m.category or ""}
+            "portal": m.portal or "", "job": m.job_key or "", "category": m.category or "",
+            "reuse_eligible": usable(m.question, m.answer, status=m.status or "active", updated_at=m.updated_at,
+                                    expires_at=m.expires_at, category=m.category or ""),
+            "status": m.status or "active", "quarantine_reason": m.quarantine_reason or "",
+            "fact_kind": m.fact_kind or "", "provenance": m.provenance or {}, "expires_at": iso(m.expires_at)}

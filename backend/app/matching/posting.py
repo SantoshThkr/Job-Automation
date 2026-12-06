@@ -21,9 +21,12 @@ Dates are compared in this machine's time zone (a date without a time is a calen
 from __future__ import annotations
 
 import re
+import os
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _SECONDS = {"minute": 60, "hour": 3600, "day": 86400, "week": 7 * 86400, "month": 30 * 86400, "year": 365 * 86400}
 _UNIT = {"min": "minute", "mins": "minute", "minute": "minute", "minutes": "minute", "hr": "hour", "hrs": "hour",
@@ -45,8 +48,18 @@ _MONTH_DAY_YEAR = re.compile(r"\b([A-Za-z]{3,9})[\s\-/.]+(\d{1,2})(?:st|nd|rd|th
 _NUMERIC = re.compile(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})\b")
 
 
+@lru_cache(maxsize=1)
 def local_tz():
     """This machine's time zone (where "today" and calendar dates are counted)."""
+    # astimezone().tzinfo is often only today's fixed offset. Retain timezone transition rules when available,
+    # otherwise a posting on a DST transition day incorrectly lasts 24 hours. The app reloads zones on restart.
+    try:
+        if configured := os.environ.get("TZ"):
+            return ZoneInfo(configured.lstrip(":"))
+        with open("/etc/localtime", "rb") as source:
+            return ZoneInfo.from_file(source)
+    except (OSError, ValueError, ZoneInfoNotFoundError):
+        pass
     return datetime.now().astimezone().tzinfo
 
 
@@ -64,7 +77,7 @@ class Posted:
 
     @property
     def earliest(self) -> datetime:
-        return self.at - timedelta(seconds=self.spread_s)
+        return self.at if self.date_only else self.at - timedelta(seconds=self.spread_s)
 
     def local_date(self) -> date:
         return self.at.replace(tzinfo=UTC).astimezone(local_tz()).date()
@@ -123,7 +136,11 @@ def parse_date(text: str, *, now: datetime | None = None) -> Posted | None:
             found = Posted(_local_noon_utc(date(day_month[2], day_month[1], day_month[0])), date_only=True, source="page")
         except ValueError:
             return None
-    if found is None or found.at.year < 2000 or found.at > now + timedelta(days=1):
+    if found is None or found.at.year < 2000:
+        return None
+    # Noon is only a storage convention for a day without a clock time. It may still be morning today.
+    if ((found.date_only and found.local_date() > now.replace(tzinfo=UTC).astimezone(local_tz()).date())
+            or (not found.date_only and found.at > now)):
         return None
     return found
 
@@ -147,10 +164,13 @@ def parse_label(text: str, *, seen: datetime) -> Posted | None:
                       spread_s=step)
     if re.search(r"\b(?:just\s+now|moments?\s+ago)\b", text, re.I):
         return Posted(seen, source="label", spread_s=_SECONDS["hour"])
+    if re.search(r"\b(?:today|this\s+(?:morning|afternoon|evening)|yesterday)\b", text, re.I):
+        day = seen.replace(tzinfo=UTC).astimezone(local_tz()).date()
+        if _YESTERDAY.search(text):
+            day -= timedelta(days=1)
+        return Posted(_local_noon_utc(day), date_only=True, source="label", spread_s=_SECONDS["day"])
     if _JUST_NOW.search(text) or re.search(r"\bfew\s+(?:minutes|hours)\s+ago\b", text, re.I):
         return Posted(seen, source="label", spread_s=_SECONDS["day"])  # "Today", "Few hours ago"
-    if _YESTERDAY.search(text):
-        return Posted(seen - timedelta(days=1), source="label", spread_s=_SECONDS["day"])
     return None
 
 
@@ -229,32 +249,74 @@ def verdict(posted: Posted | None, window: Window, *, now: datetime | None = Non
         return "in", "all posting dates are allowed (you chose 'All dates')"
     if posted is None:
         return "unknown", f"posting date unknown - not applied automatically while the job-recency window is {window.label()}"
+    state = recency_state(posted, window, now=now)
+    earliest, _latest = posting_bounds(posted)
+    if earliest > now:
+        return "unknown", "posting date is in the future - not reliable evidence of a recent job"
     shown = describe(posted, now=now)
     if window.start or window.end:
         day, first = posted.local_date(), posted.earliest_date()
-        if window.end and first > window.end and not posted.open_ended:
+        if state == "out" and window.end and first > window.end:
             return "out", f"posted {shown}: after your date range ({window.label()})"
-        if window.start and day < window.start:
+        if state == "out":
             return "out", f"posted {shown}: before your date range ({window.label()})"
         if posted.open_ended and (window.start or (window.end and day > window.end)):
             return "unknown", f"posted {shown}: the listing gives only a lower bound on age for {window.label()}"
-        if (window.end and day > window.end) or (window.start and first < window.start):
+        if state == "unknown":
             return "unknown", (f"posted {shown}: the listing's label is precise only to {_precision(posted.spread_s)}, "
                                f"so it may lie outside {window.label()} - yours to decide")
         return "in", f"posted {shown}: within {window.label()}"
     assert window.days is not None
-    if posted.date_only:  # a calendar date: "the last 7 days" are today and the 7 days before it
-        inside = age_days(posted, now=now) <= window.days
-    else:
-        inside = posted.at >= now - timedelta(days=window.days)
-    if not inside:
+    if state == "out":
         return "out", f"posted {shown}: outside your job-recency window ({window.label()})"
     if posted.open_ended:
         return "unknown", f"posted {shown}: possibly much earlier - outside your window ({window.label()}) is likely"
-    if not posted.date_only and posted.earliest < now - timedelta(days=window.days):
-        return "unknown", (f"posted {shown}: the listing's label is precise only to {_precision(posted.spread_s)}, "
+    if state == "unknown":
+        precision = "a day" if posted.date_only else _precision(posted.spread_s)
+        return "unknown", (f"posted {shown}: the posting evidence is precise only to {precision}, "
                            f"so it may be just outside your window ({window.label()}) - yours to decide")
     return "in", f"posted {shown}: within {window.label()}"
+
+
+def posting_bounds(posted: Posted, *, zone=None) -> tuple[datetime, datetime]:
+    """Possible UTC posting times. A date means the entire local day, never an invented noon timestamp.
+
+    Construct both midnights in the local zone so daylight-saving days may last 23 or 25 hours.
+    Open-ended labels are handled separately by verdict().
+    """
+    if posted.date_only:
+        zone = zone or local_tz()
+        day = posted.at.replace(tzinfo=UTC).astimezone(zone).date()
+        first = datetime.combine(day, time.min, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+        end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone).astimezone(UTC).replace(tzinfo=None)
+        return first, end - timedelta(microseconds=1)
+    return posted.earliest, posted.at
+
+
+def recency_state(posted: Posted | None, window: Window, *, now: datetime, zone=None) -> str:
+    """The interval decision without rendering prose. Batch callers resolve the local zone once."""
+    if window.all_dates:
+        return "in"
+    if posted is None:
+        return "unknown"
+    zone = zone or local_tz()
+    earliest, latest = posting_bounds(posted, zone=zone)
+    if earliest > now:
+        return "unknown"
+    if window.start or window.end:
+        day = posted.at.replace(tzinfo=UTC).astimezone(zone).date()
+        first = posted.earliest.replace(tzinfo=UTC).astimezone(zone).date()
+        if window.end and first > window.end and not posted.open_ended:
+            return "out"
+        if window.start and day < window.start:
+            return "out"
+        if posted.open_ended and (window.start or (window.end and day > window.end)):
+            return "unknown"
+        return "unknown" if ((window.end and day > window.end) or (window.start and first < window.start)) else "in"
+    cutoff = now - timedelta(days=window.days)
+    if latest < cutoff:
+        return "out"
+    return "unknown" if posted.open_ended or earliest < cutoff else "in"
 
 
 def age_days(posted: Posted, *, now: datetime | None = None) -> float:

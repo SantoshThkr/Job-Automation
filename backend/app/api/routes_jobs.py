@@ -6,9 +6,8 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from datetime import UTC, timedelta
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.ai.job_assistant import JobAssistant
@@ -74,7 +73,7 @@ def list_jobs(
     stored = AgentState.get(db).recency
     window = window_from(stored)
     if recency and not window.all_dates:
-        filters.append(_posted_filter(window, include_undated))
+        filters.append(_posted_filter(db, window, include_undated))
     if applications_only:
         stmt = stmt.join(Application, Application.job_id == Job.id)
         count_stmt = count_stmt.join(Application, Application.job_id == Job.id)
@@ -88,29 +87,21 @@ def list_jobs(
             "recency": {**recency_dict(stored), "applied": bool(recency and not window.all_dates)}}
 
 
-def _posted_filter(window, include_undated: bool):
-    """Jobs posted within the window (by their stored posting date; an open-ended "3+ weeks ago" counts by its
-    latest possible date). Jobs without a posting date only when asked for."""
-    from datetime import datetime, time
+def _posted_filter(db: Session, window, include_undated: bool):
+    """Use the agent's interval verdict for filtering and counts before pagination.
 
-    from app.matching.posting import _local_noon_utc, local_tz, utcnow
+    Read only lightweight posting columns, not descriptions or applications. This also handles legacy labels,
+    uncertain rounded ages, custom ranges and DST identically to the final submission gate.
+    """
+    from app.matching.posting import local_tz, posted_of, recency_state
 
-    def at(day, end: bool = False):
-        moment = datetime.combine(day, time.max if end else time.min, tzinfo=local_tz())
-        return moment.astimezone(UTC).replace(tzinfo=None)
-
-    if window.start or window.end:
-        cond = Job.posted_at.is_not(None)
-        if window.start:
-            cond = and_(cond, Job.posted_at >= at(window.start))
-        if window.end:
-            cond = and_(cond, Job.posted_at <= at(window.end, end=True))
-    else:  # as verdict() counts: a moment by the clock, a calendar date (stored at local noon) by days
-        today = datetime.now(local_tz()).date()
-        first_day = _local_noon_utc(today - timedelta(days=window.days))
-        cond = or_(and_(Job.posted_date_only.is_(True), Job.posted_at >= first_day),
-                   and_(Job.posted_date_only.is_not(True), Job.posted_at >= utcnow() - timedelta(days=window.days)))
-    return or_(cond, Job.posted_at.is_(None)) if include_undated else cond
+    now = utcnow()
+    zone = local_tz()
+    rows = db.execute(select(Job.id, Job.posted_at, Job.posted_date_only, Job.posted_open_ended,
+                             Job.posted_source, Job.posted_spread_s, Job.posted_text, Job.discovered_at))
+    allowed = {"in", "unknown"} if include_undated else {"in"}
+    ids = [row.id for row in rows if recency_state(posted_of(row), window, now=now, zone=zone) in allowed]
+    return Job.id.in_(ids)
 
 
 @router.get("/{job_id}")
@@ -146,7 +137,7 @@ def job_action(job_id: JobId, body: JobAction, db: Session = Depends(get_db)) ->
         set_status(db, job, JobStatus.QUEUED, "Approved by you - will apply on the next run")
         add_event(db, job.id, "user_approved", "You approved this job for application")
     elif action == "skip":
-        set_status(db, job, JobStatus.SKIPPED, body.note or "Skipped by you")
+        set_status(db, job, JobStatus.SKIPPED, "Skipped by you" + (f": {body.note}" if body.note else ""))
         add_event(db, job.id, "user_skipped", "You skipped this job")
     elif action == "retry":
         if job.status in {JobStatus.APPLIED, JobStatus.ALREADY_APPLIED} or (app and app.confirmed):
@@ -228,7 +219,10 @@ async def reevaluate(job_id: JobId, request: Request, use_ai: bool = False,
                                              location=job.location, experience_text=job.experience_text,
                                              salary_text=job.salary_text, skills=job.skills or []), use_ai=use_ai)
     save_match(db, job, result.to_dict())
-    if job.status in {JobStatus.NEW, JobStatus.SKIPPED, JobStatus.REVIEW_PENDING, JobStatus.QUEUED}:
+    from app.engine.reconsider import _yours
+
+    manual_skip = job.status == JobStatus.SKIPPED and _yours(job)
+    if not manual_skip and job.status in {JobStatus.NEW, JobStatus.SKIPPED, JobStatus.REVIEW_PENDING, JobStatus.QUEUED}:
         from app.engine.recency import adjust, current_window
 
         decision, why, _ = adjust(Decision(result.decision), decision_reason(result, get_profile().matching.apply_threshold),

@@ -284,6 +284,8 @@ def h_notice(ctx, p, q):
     if days is None:
         return _missing("professional.notice_period_days")
     lwd = parse_profile_date(p.professional.last_working_day)
+    yes_no = _wants_yes_no(ctx) or (ctx.field_type in {"text", "textarea", "radio", "select"} and bool(re.search(r"(?:^|[.!?]\s+)\s*(?:can you (?:join|start)|are you (?:available|serving))\b", ctx.question, re.I)))
+    available_days = max(days, (lwd - date.today()).days + 1) if p.professional.serving_notice and lwd and lwd >= date.today() else days
     if ctx.field_type == "date" or re.search(r"\bdate\b", q):
         def shown(d: date) -> str:  # 'Date available (DD/MM/YYYY)' -> that format; a date control takes ISO
             return (format_date_for(q, d) if ctx.field_type != "date" else None) or d.isoformat()
@@ -293,7 +295,7 @@ def h_notice(ctx, p, q):
         start = date.today() + timedelta(days=days)
         return Answer(shown(start), 0.88, "derived", note=f"today + {days} days notice")
     if (re.search(r"how\s+soon|when\s+can\s+you|earliest|available\s+to\s+(?:start|join)", q) and not ctx.options
-            and not _wants_yes_no(ctx) and not _is_numeric_field(ctx)):
+            and not yes_no and not _is_numeric_field(ctx)):
         if p.professional.serving_notice and lwd and lwd >= date.today():
             return Answer(f"After my last working day ({p.professional.last_working_day})", 0.93, "derived",
                           note="serving notice")
@@ -302,10 +304,10 @@ def h_notice(ctx, p, q):
         return Answer(f"Within {days} days", 0.93, "derived", note=f"notice period {days} days")
     if re.search(r"immediate\s+join", q) and not ctx.options and not _is_numeric_field(ctx):
         # "Immediate joiner only" typed as a statement: can you?
-        if days <= 15:
+        if days == 0:
             return Answer("Yes", 0.9, "derived", yes_no=True, note=f"notice period {days} days")
         return Answer(f"No - my notice period is {days} days", 0.9, "derived", yes_no=False, note=f"notice period {days} days")
-    if ctx.options and not (_wants_yes_no(ctx) and re.search(r"immediate|serving", q)):  # (Yes / No chips: below)
+    if ctx.options and not yes_no:  # (Yes / No chips: below)
         opts_low = " ".join(ctx.options).lower()
         scale = 30.0 if "month" in opts_low and "day" not in opts_low else 1.0
         picked = _choose_notice_option(days, ctx.options)
@@ -318,16 +320,16 @@ def h_notice(ctx, p, q):
         if re.search(r"how\s+many\s+weeks", q):
             return Answer(fmt_num(round(days / 7, 1)), 0.95, "profile")
         return Answer(str(days), 0.97, "profile")
-    if _wants_yes_no(ctx):
+    if yes_no:
         # e.g. "Can you join immediately?" / "Are you serving notice period?"
         if re.search(r"serving", q):
             return _yn(p.professional.serving_notice, 0.95)
         if re.search(r"immediate", q):
-            return _yn(days <= 15, 0.9)
-        m = re.search(r"within\s+(\d+)\s*(days|months?)", q)
+            return _yn(available_days == 0, 0.9)
+        m = re.search(r"(?:within|in)\s+(\d+)\s*(days?|weeks?|months?)", q)
         if m:
-            limit = int(m.group(1)) * (30 if m.group(2).startswith("month") else 1)
-            return _yn(days <= limit, 0.93)
+            limit = int(m.group(1)) * (30 if m.group(2).startswith("month") else 7 if m.group(2).startswith("week") else 1)
+            return _yn(available_days <= limit, 0.93)
         return None
     if days == 0:
         return Answer("Immediate", 0.97, "profile")
@@ -433,11 +435,13 @@ def skill_groups(q: str) -> list[tuple[list[str], bool]]:
 
 def _skill_value(p: Profile, s: str) -> tuple[float | None, bool, list[str]]:
     """(years or None, listed in your skills, work-history roles the years were derived from)."""
-    canon = canonicalize(s)
-    listed = canon in {canonicalize(x) for x in p.skills.all}
+    from app.answers.topics import fact_skill
+
+    canon = fact_skill(s)
+    listed = canon in {fact_skill(x) for x in p.skills.all}
     yrs = p.skills.years_for(canon)
     if yrs is None:
-        yrs = next((v for k, v in p.skills.years.items() if canonicalize(k) == canon), None)
+        yrs = next((v for k, v in p.skills.years.items() if fact_skill(k) == canon), None)
     derived_from: list[str] = []
     if yrs is None:
         from app.answers.knowledge import CandidateKnowledge, floor_half
@@ -448,6 +452,8 @@ def _skill_value(p: Profile, s: str) -> tuple[float | None, bool, list[str]]:
 
 
 def h_experience(ctx, p, q):
+    from app.answers.memory_policy import experience_option_scale
+    option_scale = experience_option_scale(q, ctx.options)
     total = p.professional.total_experience_years
     months = bool(re.search(r"\bmonths?\b", q)) and not re.search(r"years?\s+and\s+months", q)
     skills = _question_skills(q)
@@ -462,13 +468,16 @@ def h_experience(ctx, p, q):
             unknown: Answer | None = None
             for s in group:
                 yrs, listed, derived_from = _skill_value(p, s)
-                canon = canonicalize(s)
+                from app.answers.topics import fact_skill, explicit_only
+                canon = fact_skill(s)
                 if yrs is not None:
                     known.append(yrs)
                     if derived_from:
                         derived_notes.append(f"{canon}: {fmt_num(yrs)} yrs from work-history dates")
+                elif explicit_only(canon):
+                    unknown = unknown or _missing(f"skills.years['{canon}'] (specific tool/version/discipline)")
                 elif yes_no and not (listed and re.search(r"\d+(?:\.\d+)?\s*\+?\s*(?:years?|yrs?)", q)):
-                    known.append(1.0 if listed else 0.0)  # (a listed skill without years cannot pass a threshold)
+                    known.append(1.0 if listed else 0.0)  # a missing duration cannot pass a threshold
                 elif not listed and p.skills.complete is True:
                     unknown = unknown or Answer("0", 0.9, "derived", numeric=0.0,
                                                 note=f"'{canon}' is not in your skills, which you declared complete")
@@ -491,8 +500,8 @@ def h_experience(ctx, p, q):
             return _yn(yrs > 0, 0.9, note=f"skills: {', '.join(skills)}")
         v = yrs * 12 if months else yrs
         if derived_notes:
-            return Answer(fmt_num(v), 0.9, "derived", numeric=yrs, note="; ".join(derived_notes))
-        return Answer(fmt_num(v), 0.95, "profile", numeric=yrs, note=f"skill years for {', '.join(skills)}")
+            return Answer(f"{v:g}" if months else fmt_num(v), 0.9, "derived", numeric=yrs, unit_scale=option_scale, note="; ".join(derived_notes))
+        return Answer(f"{v:g}" if months else fmt_num(v), 0.95, "profile", numeric=yrs, unit_scale=option_scale, note=f"skill years for {', '.join(skills)}")
     if re.search(r"relevant|front[\s-]?end|ui\s+development|web\s+development", q):
         yrs = p.professional.relevant_experience_years or None
         if yrs is None:
@@ -519,7 +528,7 @@ def h_experience(ctx, p, q):
             return _yn(yrs >= float(m.group(1)), 0.95)
         return _yn(yrs > 0, 0.85)
     v = yrs * 12 if months else yrs
-    return Answer(fmt_num(v), 0.99, "profile", numeric=yrs)
+    return Answer(f"{v:g}" if months else fmt_num(v), 0.99, "profile", numeric=yrs, unit_scale=option_scale)
 
 
 _WITH_TOPIC = re.compile(r"years\s+of\s+(?:work\s+|professional\s+|hands[\s-]?on\s+)?experience\s+do\s+you\s+have\s+"
@@ -1117,6 +1126,8 @@ def h_employed(ctx, p, q):
                       note=f"your last working day ({p.professional.last_working_day}) has passed but a current company "
                            "is listed - please confirm")
     if p.professional.current_company:
+        if ctx.options and any("employed" in o.lower() for o in ctx.options):
+            return Answer("Employed", 0.9, "profile")
         return _yn(True, 0.9)
     return _missing("professional.current_company")
 
@@ -1158,9 +1169,8 @@ def h_source(ctx, p, q):
 
 
 def h_consent(ctx, p, q):
-    if ctx.field_type in {"checkbox", "radio", "select"} or _wants_yes_no(ctx):
-        return Answer("Yes", 0.9, "derived", yes_no=True, note="application consent / accuracy confirmation")
-    return None
+    return Answer(None, 0.0, "none", needs_review=True,
+                  note="Employer-specific consent/accuracy statement requires your explicit answer")
 
 
 _IF_NONE_TYPE = re.compile(r"if\s+(?:no|not|none|not\s+applicable)\b[\s,]*(?:please\s+)?(?:type|enter|write|put|mention|say|"
@@ -1249,10 +1259,32 @@ def h_skill_yes_no(ctx, p, q):
     skills = _question_skills(q)
     if not skills or not (_wants_yes_no(ctx) or ctx.field_type in {"select", "radio"}):
         return None
-    mine = {canonicalize(s) for s in p.skills.all}
-    has = all(canonicalize(s) in mine for s in skills)
-    # (a "No" is only stated for you when you declared the skills list complete; otherwise it is suggested and asked)
-    return _yn(has, 0.88 if has or p.skills.complete is True else 0.7, note=f"skills: {', '.join(skills)}")
+    from app.answers.topics import fact_skill, explicit_only
+    mine = {fact_skill(s) for s in p.skills.all}
+    from app.answers.knowledge import CandidateKnowledge
+    evidence = CandidateKnowledge(p)
+    source_keys = []
+    outcomes = []
+    for group, any_of in skill_groups(q) or [(skills, False)]:
+        values = []
+        for skill in group:
+            topic = fact_skill(skill)
+            explicit = p.skills.years_for(topic)
+            if topic in mine or (explicit is not None and explicit > 0) or evidence.has_skill(topic):
+                values.append(True)
+                source_keys += [f.key for f in evidence.facts if topic in f.skills]
+            elif explicit_only(topic):
+                values.append(None)
+            else:
+                values.append(False if p.skills.complete is True else None)
+        result = (True if True in values else None if None in values else False) if any_of else (
+            False if False in values else None if None in values else True)
+        outcomes.append(result)
+    if None in outcomes:
+        return Answer(None, 0.0, "profile", needs_review=True, note="Specific skill/tool usage is not verified: " + ", ".join(skills))
+    answer = _yn(all(outcomes), 0.88, note=f"skills: {', '.join(skills)}")
+    answer.sources = list(dict.fromkeys(source_keys)) or ["skills.primary", "skills.secondary", "skills.years"]
+    return answer
 
 
 def h_skills_multi(ctx, p, q):
@@ -1262,8 +1294,9 @@ def h_skills_multi(ctx, p, q):
     opts = real_options(ctx.options)
     if ctx.field_type != "checkbox_group" or not opts:
         return None
-    mine = {canonicalize(x) for x in p.skills.all}
-    picks = [o for o in opts if (named := {canonicalize(x) for x in _question_skills(o)}) and named & mine]
+    from app.answers.topics import fact_skill
+    mine = {fact_skill(x) for x in p.skills.all}
+    picks = [o for o in opts if (named := {fact_skill(x) for x in _question_skills(o)}) and named & mine]
     if not picks:
         return Answer(None, 0.0, "profile", needs_review=True,
                       note="none of the listed options is a skill in your profile - please choose")
@@ -1306,14 +1339,14 @@ def _preference(attr: str, what: str) -> Handler:
     return h
 
 
-_LOCATION_OK = re.compile(r"(?:ok(?:ay)?|fine|comfortable|willing|open|happy|able|ready|agree\w*)\s+(?:with|to|for)\s+"
+_LOCATION_OK = re.compile(r"(?:ok(?:ay)?|fine|comfortable|willing|open|happy|able|ready|agree\w*)\s+(?:with|to|for|working\s+from)\s+"
                           r"(?:\w+\s+){0,5}?(?:locations?|based)\b|^(?:job\s+|work\s+|office\s+|base\s+)?locations?\b", re.I)
 
 
 def h_location_ok(ctx, p, q):
     """'Are you okay with the office location, Pune?' / 'Locations: Bangalore, Pune, Noida' (Yes / No): yes when one
     of the cities is where you live or prefer to work, else your willingness to relocate."""
-    if not (_wants_yes_no(ctx) or (ctx.field_type in {"text", "textarea"} and not ctx.options
+    if not (_wants_yes_no(ctx) or (ctx.field_type in {"text", "textarea", "radio", "select"}
                                    and (_YES_NO_QUESTION.search(q) or re.search(r"\bare you (?:ok(?:ay)?|comfortable) with (?:it|that|this)\b", q)))):  # compound office-location question in a text box
         return None
     cities = [c for c in parse_locations(q) if c not in {"remote", "anywhere"}]
@@ -1364,7 +1397,7 @@ RULES: list[tuple[str, Handler, bool]] = [
     (r"^country$|country\s+of\s+residence|which\s+country|^country\s", _personal("country", "country"), True),
     (r"street|address\s+line|^address|residential\s+address", _personal("address", "address"), True),
     # ("current monthly salary" is not matched: in-hand pay is not your CTC / 12 - asked once, then remembered)
-    (r"(?:current|present)\s+(?:(?:overall|total|gross|annual|yearly|fixed|base)\s+){0,2}(?:ctc|salary|compensation|package|remuneration)|\bcctc\b|current\s+fixed", h_salary("current"), False),
+    (r"(?:current\s*/\s*last\s+drawn|last\s+drawn|current|present)\s+(?:(?:overall|total|gross|annual|yearly|fixed|base)\s+){0,2}(?:ctc|salary|compensation|package|remuneration)|\bcctc\b|current\s+fixed", h_salary("current"), False),
     (r"(?:annual|yearly|total)\s+(?:\w+\s+)?compensation\s+range|compensation\s+range|salary\s+range|"
      r"expected\s+(?:annual\s+|yearly\s+|base\s+|total\s+|overall\s+|gross\s+|fixed\s+)*(?:ctc|salary|compensation|package|pay|remuneration)|expected\s+annual|salary\s+expectation|"
      r"desired\s+(?:annual\s+|yearly\s+|base\s+|total\s+|overall\s+|gross\s+)*(?:salary|compensation|pay|ctc)|\bectc\b|(?:compensation|pay)\s+expectation|expected\s+fixed", h_salary("expected"), False),
@@ -1372,7 +1405,7 @@ RULES: list[tuple[str, Handler, bool]] = [
     (r"^(?:what(?:'s|\s+is)\s+)?(?:your\s+)?(?:annual\s+|total\s+)?ctc\b(?!\s*(?:expect|hike|offered|range|budget|for\s+this|of\s+this))"
      r"[^?]{0,30}\??$", h_salary("current"), False),
     (r"salary\s+currency|currency", h_salary_currency, True),
-    (r"notice\s+period|how\s+soon\s+can\s+you\s+join|joining\s+(?:time|date)|earliest\s+(?:start|joining|possible)|when\s+can\s+you\s+(?:start|join)|available\s+to\s+(?:start|join)|join\s+immediately|start\s+date|serving\s+notice|"
+    (r"can\s+you\s+join\s+(?:us\s+)?immediately|notice\s+period|how\s+soon\s+can\s+you\s+join|joining\s+(?:time|date)|earliest\s+(?:start|joining|possible)|when\s+can\s+you\s+(?:start|join)|available\s+to\s+(?:start|join)|join\s+immediately|start\s+date|serving\s+notice|"
      r"^date\s+available|available\s+(?:from|date)\b|availability\s+date|date\s+of\s+(?:joining|availability)|"
      r"how\s+(?:soon|quickly|early)\s+(?:can|could|would)\s+you\s+(?:be\s+able\s+to\s+)?(?:start|join)|"
      r"when\s+(?:could|would)\s+you\s+(?:be\s+able\s+to\s+)?(?:start|join)|"
@@ -1429,10 +1462,10 @@ RULES: list[tuple[str, Handler, bool]] = [
      r"willing\s+to\s+(?:work|take|accept|join)(?:\s+(?:on|in|as))?)\s+(?:\w+\s+){0,4}?"
      r"(?:contract(?:ual)?|contract[\s-]to[\s-]hire|c2h|temporary|fixed[\s-]term)\b(?!\s+(?:rate|duration|terms))",
      _preference("open_to_contract", "contract / temporary roles"), False),
-    (r"preferred\s+(?:work\s+|job\s+)?(?:locations?|cit(?:y|ies))|looking\s+for\s+jobs?\s+in\b|locations?\s+preferences?|"
+    (r"preferred\s+(?:working\s+|work\s+|job\s+)?(?:locations?|cit(?:y|ies))|looking\s+for\s+jobs?\s+in\b|locations?\s+preferences?|"
      r"cit(?:y|ies)\s+you\s+(?:are\s+)?(?:open\s+to|prefer)", h_preferred_location, False),
     (r"^(?:current\s+)?city\b|current\s+(?:city|location)|^location$|^location\s|where\s+are\s+you\s+(?:currently\s+)?(?:based|located|living)|where\s+will\s+you\s+be\s+(?:physically\s+)?(?:based|located|working\s+from)|place\s+of\s+residence|city\s+of\s+residence", h_city, False),
-    (r"(?:work|working)\s+from\s+(?:the\s+|our\s+)?office|on[\s-]?site|in[\s-]office|in[\s-]person|come\s+to\s+(?:the\s+|our\s+)?office|\bwfo\b|hybrid|commut|work\s+remotely|remote\s+work", h_onsite, False),
+    (r"(?:work|working)\s+from\s+(?:the\s+|our\s+)?(?:[a-z]+\s+)?office|on[\s-]?site|in[\s-]office|in[\s-]person|come\s+to\s+(?:the\s+|our\s+)?office|\bwfo\b|hybrid|commut|work\s+remotely|remote\s+(?:work|setup|arrangement)", h_onsite, False),
     (r"sponsor", h_sponsorship, False),
     (r"\bvisa\b|work\s+permit|green\s*card|\bh-?1b\b", h_visa, False),
     (r"authori[sz]ed\s+to\s+work|legally\s+(?:authori[sz]ed|eligible|permitted)|right\s+to\s+work|work\s+permit|eligible\s+to\s+work|work\s+authori[sz]ation", h_authorization, False),
@@ -1447,7 +1480,7 @@ RULES: list[tuple[str, Handler, bool]] = [
     (r"(?:job\s+title|position|role|job)\s+(?:you\s+are\s+|you're\s+)?(?:applying|applied)\s+(?:for|to)|(?:position|role|job)\s+applied\s+for|applying\s+for\s+(?:the\s+)?(?:position|role)\s+of", h_applied_title, False),
     (r"current\s+(?:job\s+)?(?:title|designation|role|position)|^(?:job\s+)?title$|designation|most\s+recent\s+(?:job\s+)?title|current\s+or\s+(?:most\s+)?recent\s+(?:job\s+)?title", h_current_title, False),
     (r"\bjob\s+title\b|^title\b|^your\s+title$", h_current_title, True),
-    (r"currently\s+(?:employed|working)", h_employed, False),
+    (r"currently\s+(?:employed|working)|current\s+employment\s+status", h_employed, False),
     (r"\benglish\b", h_english, False),
     (r"\bgender\b|\bsex\b", _diversity("gender"), False),
     (r"pronoun", _diversity("pronouns"), False),

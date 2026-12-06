@@ -166,7 +166,10 @@ _SCAN_JS = r"""
                 name: el.name || '', required: false, options: [], value: '', maxLength: null, placeholder: '', accept: '', multiple: type === 'checkbox' };
           groups.set(key, g); out.push(g);
         }
-        let optLabel = ownLabel(el);
+        // aria-labelledby may point at the group question for every radio. Prefer its explicit option label.
+        const directLabel = labelEl(el);
+        let optLabel = (directLabel && T(directLabel)) || ownLabel(el);
+        if (optLabel && optLabel.trim() === g.label.trim()) optLabel = '';
         if (!optLabel) {  // card-style options: the text of the box that holds only this radio
           let box = el.parentElement;
           for (let d = 0; d < 4 && box && !optLabel; d++, box = box.parentElement) {

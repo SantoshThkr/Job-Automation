@@ -152,6 +152,31 @@ class CandidateKnowledge:
                           f"{' (' + str(e.end_year) + ')' if e.end_year else ''}", "education")
         if pr.certifications:
             self._add("professional.certifications", ", ".join(pr.certifications), "education")
+        self.resume_projects: dict[str, dict] = {}
+        from app.answers.resume_evidence import project_claims, skill_claims
+        from app.answers.topics import precise_topics
+        seen = set()
+        for resume in profile.resumes:
+            path = resume.absolute_path
+            if not path.is_file():
+                continue
+            stat = path.stat()
+            for skill_claim in skill_claims(str(path), stat.st_mtime_ns, stat.st_size):
+                identity = (skill_claim["sha256"], skill_claim["source"])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                self._add(f"resume.{resume.id}.{skill_claim['source']}", skill_claim["text"], "resume_skill",
+                          set(extract_skills(skill_claim["text"])) | set(precise_topics(skill_claim["text"])))
+            for claim in project_claims(str(path), stat.st_mtime_ns, stat.st_size):
+                identity = (claim["sha256"], claim["source"])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                key = f"resume.{resume.id}.{claim['source']}"
+                self.resume_projects[key] = claim
+                self._add(key, f"{claim['name']} ({claim.get('context', 'resume project')}): {claim['text']} Technologies: {claim['technologies']}",
+                          "resume_project", set(extract_skills(claim["technologies"])))
         self.name = p.full_name
 
     def _add(self, key: str, text: str, kind: str, skills: set[str] | None = None) -> None:
@@ -161,11 +186,14 @@ class CandidateKnowledge:
     # ------------------------------------------------------------ skills
     @property
     def skill_set(self) -> set[str]:
-        return {canonicalize(s) for s in self.profile.skills.all}
+        from app.answers.topics import fact_skill
+        return {fact_skill(s) for s in self.profile.skills.all}
 
     def has_skill(self, skill: str) -> bool:
-        c = canonicalize(skill)
-        return c in self.skill_set or any(c in f.skills for f in self.facts if f.kind in {"role", "project"})
+        from app.answers.topics import fact_skill
+        c = fact_skill(skill)
+        explicit = self.profile.skills.years_for(c)
+        return (explicit is not None and explicit > 0) or c in self.skill_set or any(c in f.skills for f in self.facts if f.kind in {"role", "project", "resume_project", "resume_skill"})
 
     def roles_using(self, skill: str) -> list[tuple[int, WorkExperience]]:
         c = canonicalize(skill)
@@ -178,13 +206,16 @@ class CandidateKnowledge:
 
     def skill_years(self, skill: str) -> tuple[float | None, list[str]]:
         """Explicit skills.years, else the merged duration of the roles that list the skill."""
-        c = canonicalize(skill)
+        from app.answers.topics import fact_skill, explicit_only
+        c = fact_skill(skill)
         explicit = self.profile.skills.years_for(c)
         if explicit is None:
-            explicit = next((v for k, v in self.profile.skills.years.items() if canonicalize(k) == c and v is not None),
+            explicit = next((v for k, v in self.profile.skills.years.items() if fact_skill(k) == c and v is not None),
                             None)
         if explicit is not None:
             return float(explicit), [f"skills.years['{c}']"]
+        if explicit_only(c):
+            return None, []
         roles = self.roles_using(c)
         intervals = [iv for _, w in roles if (iv := role_interval(w, self.today))]
         if not intervals:
@@ -262,7 +293,7 @@ class CandidateKnowledge:
                 and not re.match(r"^\s*(?:\d+\+?\s+years?|strong|experience|experienced)\b", f.text, re.I)]
 
     def project_facts(self) -> list[Fact]:
-        projects = [f for f in self.facts if f.kind == "project"]
+        projects = [f for f in self.facts if f.kind in {"project", "resume_project"}]
         if projects:
             return projects
         # concrete role summaries (what was built, with which technologies) can describe project work
@@ -273,8 +304,12 @@ class CandidateKnowledge:
         return out
 
     # ------------------------------------------------------------ for prompts / validation
-    def prompt_block(self, job: JobInput | None, limit_chars: int = 3500) -> str:
-        lines = [f"[{f.key}] {f.text}" for f in self.facts]
+    def prompt_block(self, job: JobInput | None, limit_chars: int = 5500, question: str = "") -> str:
+        focus = set(extract_skills(question + " " + (job.description if job else "")))
+        facts = sorted(self.facts, key=lambda f: (-(len(f.skills & focus)), f.kind not in {"project", "resume_project"}))
+        lines = [f"[{f.key}] {f.text}" for f in facts]
+        lines.insert(0, "Resume entries are candidate-supplied project claims, not verified durations or employment status. "
+                     "Do not infer years with a tool/version from role dates, or turn a project delivery time into tenure.")
         total, _ = self.total_years_phrase()
         if total:
             lines.insert(0, f"[professional.total_experience_years] {total} of professional experience")

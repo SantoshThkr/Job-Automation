@@ -42,7 +42,14 @@ _YOURS = ("rejected by you", "skipped by you")
 
 def _yours(job: Job) -> bool:
     """You skipped / rejected it yourself: that decision is never revisited."""
-    return (job.status_reason or "").strip().lower().startswith(_YOURS)
+    if (job.status_reason or "").strip().lower().startswith(_YOURS):
+        return True
+    for event in reversed(job.events):
+        if event.type == "user_skipped":
+            return True  # also protects legacy custom-note skips
+        if event.type in {"user_approved", "user_retry"}:
+            return False  # your later explicit choice supersedes the earlier rejection
+    return False
 
 
 def reconsider_skipped(profile: Profile, *, run_id: int | None = None, max_age_days: int = 30,
