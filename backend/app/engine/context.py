@@ -76,6 +76,9 @@ class ApplyContext:
     submit_blockers: list[str] = field(default_factory=list)
     # the last check before the irreversible click: '' or why this job must not be applied to now (its age)
     recency_check: Callable[[Page | None], Awaitable[str]] | None = None
+    submission_check: Callable[[Page | None], Awaitable[str]] | None = None
+    submission_blocked: str = ""
+    _submission_page: Any = None
     recency_blocked: str = ""
     answers_log: list[tuple[QuestionContext, Answer]] = field(default_factory=list)
     on_step: Callable[[str, str], Awaitable[None]] | None = None  # (description, url) -> dashboard "current step"
@@ -113,6 +116,7 @@ class ApplyContext:
     async def log_question(self, question: str, ans: Answer, *, filled: bool, verified: bool | None,
                            problem: str = "") -> None:
         from app.answers.answerer import MODE_LABEL, describe_sources
+        from app.engine.workflow import classify
 
         lines = [f"Question detected: {question[:200]}"]
         if ans.mode == "ask" or ans.value is None:
@@ -135,7 +139,9 @@ class ApplyContext:
             level = "warning" if problem or ans.needs_review else "info"
         await self.log_event("question", "\n".join(lines), level=level,
                              data={"category": ans.category, "mode": ans.mode, "sources": ans.sources[:12],
-                                   "confidence": round(ans.confidence, 3), "verified": verified})
+                                   "confidence": round(ans.confidence, 3), "verified": verified,
+                                   "hold_category": classify(
+                                       (problem or ans.note) + " " + question) if ans.needs_review else ""})
 
     async def _on_answer(self, f: FormField | None, q: QuestionContext, a: Answer) -> None:
         self.answers_log.append((q, a))
@@ -178,7 +184,17 @@ class ApplyContext:
         from app.answers.options import choice_labels
 
         # every question shown in the dashboard lists each choice once (whatever the page's markup repeated)
-        questions = [{**q, "options": choice_labels(q.get("options"))} for q in questions]
+        from app.answers.answerer import canonical_key
+        from app.answers.memory_policy import consent_question
+        from app.engine.workflow import classify
+        questions = [{**q, "options": choice_labels(q.get("options")),
+                      "reusable_key": canonical_key(q.get("question", "")),
+                      "scope": "job" if consent_question(q.get("question", "")) or
+                          classify(q.get("question", "")) == "employer_specific_approval" else
+                          "fresh_availability" if classify(q.get("question", "")) == "fresh_availability" else "candidate_fact"}
+                     for q in questions if q.get("required", True)]
+        if not questions:
+            return None
         names = "; ".join(str(q.get("question", ""))[:80] for q in questions[:4])
         reason = intro or f"{len(questions)} question(s) need your answer"
         reason = f"{reason}: {names}"
@@ -191,6 +207,15 @@ class ApplyContext:
         return None
 
     async def mark_submit_attempt(self) -> None:
+        from app.browser.errors import ManualActionRequired
+        from app.engine.workflow import authorization_reason
+        why = authorization_reason(self.profile, self._submission_page.url if self._submission_page else "",
+                                   submitting=True)
+        if not why and self.submission_check:
+            why = await self.submission_check(self._submission_page)
+        if why:
+            self.submission_blocked = why
+            raise ManualActionRequired(why)
         if self.on_submit_attempt is not None:
             await self.on_submit_attempt()
 
@@ -215,6 +240,15 @@ class ApplyContext:
                              + (f" ({len(unresolved)} question(s) would need review)" if unresolved else ""),
                              unresolved=unresolved)
             return SubmitDecision.DRY_RUN
+        from app.engine.workflow import authorization_reason
+        self._submission_page = page
+        why = authorization_reason(self.profile, page.url if page else "", submitting=True)
+        if not why and self.submission_check:
+            why = await self.submission_check(page)
+        if why:
+            self.submission_blocked = why
+            await self.event("workflow_hold", why, level="warning")
+            return SubmitDecision.MANUAL
         if self.submit_blockers:
             await self.event("blocked", "Profile incomplete - not submitting: " + "; ".join(self.submit_blockers),
                              level="warning")
@@ -228,10 +262,14 @@ class ApplyContext:
         if self.approved and not unresolved:
             return SubmitDecision.SUBMIT  # multi-submit flows: you already approved this application
         reason = summary or "Application is ready - approve to submit"
+        await self.event("awaiting_authorization", reason, state="AWAITING_AUTHORIZATION")
         if unresolved:
             reason += f". Please complete in the browser: {'; '.join(unresolved[:5])}"
         res = await self.gate.wait("review", reason, page=page, detect_done=detect_submitted)
         if res in (GateResult.APPROVE, GateResult.RESOLVED):
+            if unresolved:
+                self.submission_blocked = "Form interpretation failure: required answers must be revalidated"
+                return SubmitDecision.MANUAL
             self.approved = True
         return {
             GateResult.APPROVE: SubmitDecision.SUBMIT,

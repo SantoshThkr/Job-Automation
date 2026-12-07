@@ -339,8 +339,9 @@ async def test_two_question_stops_in_a_row_are_not_a_portal_problem(engine, site
 
 # ------------------------------------------------------------------ Retry after something may have been sent
 
-def test_retry_still_needs_an_explicit_force_when_a_submit_may_have_gone_out(clean_db, site_server):
-    """Unchanged safety: only a verified "nothing was sent" lets a job be retried (or re-queued) without asking."""
+def test_retry_force_cannot_override_a_possible_submission(clean_db):
+    """A force flag cannot restart an uncertain submission. This API-only test needs no HTTP listener."""
+    site_server = "https://fixture.test"
     from fastapi.testclient import TestClient
 
     from app.main import create_app
@@ -356,7 +357,7 @@ def test_retry_still_needs_an_explicit_force_when_a_submit_may_have_gone_out(cle
         refused = c.post(f"/api/jobs/{sent}/action", json={"action": "retry"})
         assert refused.status_code == 409 and "already attempted" in refused.json()["detail"]
         assert c.get(f"/api/jobs/{sent}").json()["status"] == "MANUAL_ACTION_REQUIRED"  # nothing changed
-        assert c.post(f"/api/jobs/{sent}/action", json={"action": "retry", "force": True}).json()["status"] == "QUEUED"
+        assert c.post(f"/api/jobs/{sent}/action", json={"action": "retry", "force": True}).status_code == 409
         assert c.post(f"/api/jobs/{unsent}/action", json={"action": "retry"}).json()["status"] == "QUEUED"
 
 

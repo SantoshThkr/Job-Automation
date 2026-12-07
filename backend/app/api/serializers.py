@@ -82,7 +82,11 @@ def event_dict(ev: ApplicationEvent) -> dict[str, Any]:
 def application_dict(app: Application | None) -> dict[str, Any] | None:
     if app is None:
         return None
+    from app.engine.workflow import submission_state, classify
     return {
+        "workflow_state": submission_state(app),
+        "hold_category": "uncertain_submission" if app.submit_attempted and not app.confirmed and app.verification_state != "failed" else
+            classify(app.manual_action_reason or app.failure_reason) if app.manual_action_reason or app.failure_reason else "",
         "id": app.id, "status": app.status, "mode": app.mode, "apply_target": app.apply_target,
         "ats_platform": app.ats_platform, "resume_id": app.resume_id, "resume_path": app.resume_path,
         "attempts": app.attempts, "last_step": app.last_step, "submit_attempted": app.submit_attempted,
@@ -99,6 +103,8 @@ def _processing_stage(job: Job) -> tuple[str, str]:
     app = job.application
     status = str(job.status)
     if app and app.submit_attempted and not app.confirmed and status not in {"APPLIED", "ALREADY_APPLIED"}:
+        if app.verification_state == "failed":
+            return "SUBMISSION_FAILED", "Inspect the recorded submission failure; no automatic retry."
         return "SUBMISSION_UNVERIFIED", "Check the portal application history before retrying."
     if status in {"FAILED", "MANUAL_ACTION_REQUIRED", "DRY_RUN"} and any(term in
             (job.status_reason or "").lower() for term in ("invalid input", "validation error", "validation failed")):
@@ -112,7 +118,9 @@ def _processing_stage(job: Job) -> tuple[str, str]:
     if status == "FAILED":
         return "APPLICATION_FAILED", "Inspect the failed step and its recorded error before retrying."
     if status == "MANUAL_ACTION_REQUIRED":
-        return "APPLICATION_BLOCKED", "Resolve the recorded form, login or portal issue before continuing."
+        from app.engine.workflow import classify
+        kind = classify(job.status_reason)
+        return kind.upper(), job.status_reason or "Resolve the recorded issue before continuing."
     if status in {"NEW", "REVIEW_PENDING"} and not job.description:
         return "DETAILS_NEEDED", "Open the posting and verify its responsibilities and eligibility."
     if status == "NEW":

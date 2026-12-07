@@ -42,6 +42,8 @@ class Fact:
     text: str
     kind: str  # summary|highlight|role|skills|education|project|preference
     skills: set[str] = field(default_factory=set)
+    scope: str = "general"
+    verification: str = "source_declared"
 
 
 def _parse_ym(value: str, today: date) -> date | None:
@@ -119,6 +121,8 @@ def first_person_sentences(summary: str, current: bool = True) -> list[str]:
 class CandidateKnowledge:
     def __init__(self, profile: Profile, today: date | None = None) -> None:
         self.profile = profile
+        from app.candidate import CandidateEvidence
+        self.evidence = CandidateEvidence(profile)
         self.today = today or date.today()
         self.facts: list[Fact] = []
         p, pr = profile.personal, profile.professional
@@ -135,12 +139,12 @@ class CandidateKnowledge:
             if w.technologies:
                 text += f" Technologies: {', '.join(w.technologies)}."
             self._add(f"professional.work_history[{i}]", text, "role",
-                      {canonicalize(t) for t in w.technologies} | set(extract_skills(w.summary)))
+                      {canonicalize(t) for t in w.technologies} | set(extract_skills(w.summary)), scope="professional")
         for i, pj in enumerate(getattr(profile, "projects", []) or []):
             text = " ".join(x for x in [pj.name + ":" if pj.name else "", pj.description, pj.outcome,
                                         ("Technologies: " + ", ".join(pj.technologies)) if pj.technologies else ""] if x)
             if text.strip():
-                self._add(f"projects[{i}]", text, "project", {canonicalize(t) for t in pj.technologies})
+                self._add(f"projects[{i}]", text, "project", {canonicalize(t) for t in pj.technologies}, scope=pj.scope)
         if profile.skills.primary:
             self._add("skills.primary", ", ".join(profile.skills.primary), "skills")
         if profile.skills.secondary:
@@ -153,6 +157,7 @@ class CandidateKnowledge:
         if pr.certifications:
             self._add("professional.certifications", ", ".join(pr.certifications), "education")
         self.resume_projects: dict[str, dict] = {}
+        self.unverified_resume_claims: list[dict] = []
         from app.answers.resume_evidence import project_claims, skill_claims
         from app.answers.topics import precise_topics
         seen = set()
@@ -173,15 +178,32 @@ class CandidateKnowledge:
                 if identity in seen:
                     continue
                 seen.add(identity)
+                if claim.get("context") == "unverified frontend highlight":
+                    self.unverified_resume_claims.append(claim)
+                    continue
                 key = f"resume.{resume.id}.{claim['source']}"
                 self.resume_projects[key] = claim
                 self._add(key, f"{claim['name']} ({claim.get('context', 'resume project')}): {claim['text']} Technologies: {claim['technologies']}",
-                          "resume_project", set(extract_skills(claim["technologies"])))
+                          "resume_project", set(extract_skills(claim["technologies"])),
+                          scope="personal" if "personal" in claim.get("context", "").lower() else "professional" if re.search(r"client|production", claim.get("context", ""), re.I) else "unspecified",
+                          verification="document_claim")
         self.name = p.full_name
+        for i, fact in enumerate(self.evidence.facts):
+            if not self.evidence.current(fact):
+                continue
+            topic = fact.key.split(".", 1)[-1]
+            if fact.minimum is not None:
+                amount = f"{fact.minimum:g}" if fact.maximum == fact.minimum else f"{fact.minimum:g}–{fact.maximum:g}" if fact.maximum is not None else f"{fact.minimum:g}+"
+                text = f"Confirmed {fact.scope} {topic}: {amount} {fact.unit}; exact only when bounds coincide. {fact.context}"
+            elif fact.value is not None:
+                text = f"Confirmed {fact.scope} {topic}: {fact.value}. {fact.context}"
+            else:
+                continue
+            self.facts.append(Fact(f"candidate_facts[{i}]", text, "confirmed_fact", {topic}, fact.scope, "confirmed"))
 
-    def _add(self, key: str, text: str, kind: str, skills: set[str] | None = None) -> None:
+    def _add(self, key: str, text: str, kind: str, skills: set[str] | None = None, *, scope="general", verification="source_declared") -> None:
         self.facts.append(Fact(key, re.sub(r"\s+", " ", text).strip(), kind,
-                               skills if skills is not None else {canonicalize(s) for s in extract_skills(text)}))
+                               skills if skills is not None else {canonicalize(s) for s in extract_skills(text)}, scope, verification))
 
     # ------------------------------------------------------------ skills
     @property
@@ -190,6 +212,11 @@ class CandidateKnowledge:
         return {fact_skill(s) for s in self.profile.skills.all}
 
     def has_skill(self, skill: str) -> bool:
+        if any(self.evidence.usage(skill, scope) is True for scope in ("professional", "general")):
+            return True
+        from app.candidate import identity
+        if self.evidence.records("skill." + identity(skill)) or self.evidence.records("experience." + identity(skill)):
+            return False  # explicit negative, stale/conflicting fact or familiarity cannot be overwritten by a PDF keyword
         from app.answers.topics import fact_skill
         c = fact_skill(skill)
         explicit = self.profile.skills.years_for(c)
@@ -205,35 +232,22 @@ class CandidateKnowledge:
         return out
 
     def skill_years(self, skill: str) -> tuple[float | None, list[str]]:
-        """Explicit skills.years, else the merged duration of the roles that list the skill."""
-        from app.answers.topics import fact_skill, explicit_only
-        c = fact_skill(skill)
-        explicit = self.profile.skills.years_for(c)
-        if explicit is None:
-            explicit = next((v for k, v in self.profile.skills.years.items() if fact_skill(k) == c and v is not None),
-                            None)
-        if explicit is not None:
-            return float(explicit), [f"skills.years['{c}']"]
-        if explicit_only(c):
-            return None, []
-        roles = self.roles_using(c)
-        intervals = [iv for _, w in roles if (iv := role_interval(w, self.today))]
-        if not intervals:
-            return None, []
-        return _merge_years(intervals), [f"professional.work_history[{i}]" for i, _ in roles]
+        """Exact confirmed tenure only; role dates and range endpoints cannot become scalars."""
+        duration = self.evidence.duration(skill)
+        return (duration.minimum if duration.exact else None, [duration.source]) if duration else (None, [])
 
     def frontend_years(self) -> tuple[float | None, list[str]]:
-        pr = self.profile.professional
-        if pr.relevant_experience_years:
-            return float(pr.relevant_experience_years), ["professional.relevant_experience_years"]
-        roles = [(i, w) for i, w in enumerate(pr.work_history)
-                 if re.search(r"front[\s-]?end|\bui\b|react|angular|web", f"{w.title} {w.summary}", re.I)]
-        intervals = [iv for _, w in roles if (iv := role_interval(w, self.today))]
-        if not intervals:
-            return None, []
-        return _merge_years(intervals), [f"professional.work_history[{i}]" for i, _ in roles]
+        duration = self.evidence.duration("frontend")
+        return (duration.minimum if duration.exact else None, [duration.source]) if duration else (None, [])
 
     def total_years_phrase(self) -> tuple[str, list[str]]:
+        duration = self.evidence.duration("overall")
+        if duration:
+            n = f"{duration.minimum:g}"
+            phrase = n if duration.exact else n + "+" if duration.maximum is None else n + f"–{duration.maximum:g}"
+            return phrase + " years", [duration.source]
+        if self.evidence.records("experience.overall"):
+            return "", []
         yrs = self.profile.professional.total_experience_years
         if yrs is None:
             return "", []
@@ -307,7 +321,7 @@ class CandidateKnowledge:
     def prompt_block(self, job: JobInput | None, limit_chars: int = 5500, question: str = "") -> str:
         focus = set(extract_skills(question + " " + (job.description if job else "")))
         facts = sorted(self.facts, key=lambda f: (-(len(f.skills & focus)), f.kind not in {"project", "resume_project"}))
-        lines = [f"[{f.key}] {f.text}" for f in facts]
+        lines = [f"[{f.key}] ({f.scope}; {f.verification}) {f.text}" for f in facts]
         lines.insert(0, "Resume entries are candidate-supplied project claims, not verified durations or employment status. "
                      "Do not infer years with a tool/version from role dates, or turn a project delivery time into tenure.")
         total, _ = self.total_years_phrase()

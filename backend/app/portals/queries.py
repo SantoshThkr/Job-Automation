@@ -1,35 +1,196 @@
-"""Compile profile queries for each portal's search field."""
+"""Deterministic three-track discovery queries; titles never establish eligibility."""
+
+from __future__ import annotations
 
 import re
+from dataclasses import dataclass, field
 
-from app.matching.analyzer import classify_title
+TARGET_TITLES = {
+    "frontend": [
+        "Senior Frontend Engineer",
+        "Senior Frontend Developer",
+        "Senior React Developer",
+        "React.js Developer",
+        "Next.js Developer",
+        "UI Engineer",
+        "Frontend Lead",
+        "JavaScript Developer",
+        "Angular Developer",
+        "Frontend Software Engineer",
+    ],
+    "fullstack": [
+        "Senior Full-Stack Engineer",
+        "Full-Stack Developer",
+        "Python Full-Stack Developer",
+        "React Python Developer",
+        "React FastAPI Developer",
+        "Node.js Full-Stack Developer",
+        "MERN Stack Developer",
+        "Full-Stack Software Engineer",
+        "Software Engineer Full Stack",
+    ],
+    "fullstack_ai": [
+        "Full-Stack AI Engineer",
+        "AI Application Engineer",
+        "Generative AI Developer",
+        "GenAI Engineer",
+        "LLM Application Developer",
+        "RAG Developer",
+        "AI Integration Engineer",
+        "Agentic AI Developer",
+        "Python AI Developer",
+        "AI Software Engineer",
+    ],
+}
+_OFF = re.compile(
+    r"\b(?:manager|management|sales|accountant|graphic|designer|recruiter|marketing|director|internship|mobile|native|devops|tester|qa|research|scientist|training)\b",
+    re.IGNORECASE,
+)
 
-_SKILL_TERMS = [(r"next\.?js", "Next.js"), ("typescript", "TypeScript"), ("javascript", "JavaScript"), ("react", "React")]
+
+@dataclass
+class QuerySpec:
+    keywords: str
+    track: str
+    group: str
+    aliases: list[str] = field(default_factory=list)
 
 
-_FULLSTACK = re.compile(r"\b(?:full[ -]?stack|mern)\b", re.I)
-_OFF_TARGET = re.compile(r"\b(?:management|manager|sales|account(?:ant|ing| executive)|graphic|designer|"
-                         r"recruiter|marketing|director|internship|mobile|native|devops|tester|qa)\b", re.I)
+def query_track(title):
+    low = title.lower()
+    if _OFF.search(low):
+        return None
+    if not re.search(r"engineer|developer|development|\blead\b", low) and not re.fullmatch(
+        r"react(?:\.?js)?|next\.?js|angular|typescript|javascript|full[ -]?stack(?: ai)?|mern", low
+    ):
+        return None
+    if re.search(
+        r"\b(?:genai|generative ai|llm|rag|agentic)\b|\bai (?:application|integration|software|developer)|\bpython ai\b|full[ -]?stack ai",
+        low,
+    ):
+        return "fullstack_ai"
+    if re.search(r"full[ -]?stack|\bmern\b|react (?:python|fastapi)", low):
+        return "fullstack"
+    if re.search(r"front[ -]?end|\bui\b|react|next\.?js|javascript|typescript|angular", low):
+        return "frontend"
+    return None
+
+
+def compile_queries(portal, queries):
+    groups = {}
+    for raw in queries:
+        title = " ".join(raw.split())
+        track = query_track(title)
+        if not track:
+            continue
+        low = title.lower()
+        if track == "fullstack_ai":
+            family = next(
+                (
+                    v
+                    for rx, v in [
+                        ("agentic", "agents"),
+                        (r"\brag\b", "rag"),
+                        (r"\bllm\b", "llm"),
+                        ("integration", "integration"),
+                        ("python", "python"),
+                        ("full[ -]?stack", "fullstack"),
+                        ("genai|generative", "genai"),
+                    ]
+                    if re.search(rx, low)
+                ),
+                "application",
+            )
+        elif track == "fullstack":
+            family = next(
+                (
+                    v
+                    for rx, v in [("fastapi", "fastapi"), ("python", "python"), ("node", "node"), ("mern", "mern")]
+                    if re.search(rx, low)
+                ),
+                "general",
+            )
+        else:
+            family = next(
+                (
+                    v
+                    for rx, v in [
+                        ("next", "next"),
+                        ("angular", "angular"),
+                        ("react", "react"),
+                        ("javascript", "javascript"),
+                        ("typescript", "typescript"),
+                        (r"\blead\b", "lead"),
+                        (r"\bui\b", "ui"),
+                    ]
+                    if re.search(rx, low)
+                ),
+                "general",
+            )
+        key = track + ":" + family
+        if portal == "instahyre":
+            if track == "fullstack_ai":
+                title = "Full Stack AI"
+                key = track + ":ai"
+            elif track == "fullstack":
+                title = {
+                    "general": "Full Stack React",
+                    "python": "Full Stack Python",
+                    "fastapi": "Full Stack FastAPI",
+                    "node": "Full Stack Node.js",
+                    "mern": "MERN",
+                }[family]
+            else:
+                title = {
+                    "next": "Next.js",
+                    "angular": "Angular",
+                    "react": "React",
+                    "javascript": "JavaScript",
+                    "typescript": "TypeScript",
+                    "ui": "JavaScript",
+                    "lead": "JavaScript",
+                    "general": "JavaScript",
+                }[family]
+                key = track + ":" + title.lower()
+        groups.setdefault(key, QuerySpec(title, track, key)).aliases.append(raw)
+    return list(groups.values())
 
 
 def frontend_queries(portal: str, queries: list[str]) -> list[str]:
-    result: dict[str, str] = {}
-    for raw in queries:
-        title = " ".join(raw.split())
-        engineering = re.search(r"\b(?:engineers?|developers?|engineering|development)\b", title, re.I)
-        skill_only = re.fullmatch(r"(?:full[ -]?stack(?: ai)?|mern|front[ -]?end|react(?:\.?js)?|next\.?js|"
-                                  r"javascript|typescript)", title, re.I)
-        if _OFF_TARGET.search(title) or not (engineering or skill_only):
-            continue
-        if not _FULLSTACK.search(title) and not re.search(r"front[ -]?end|\b(?:ui|react(?:\.?js)?|javascript|typescript)\b|next\.?js", title, re.I):
-            continue
-        if classify_title(title) in {"devops", "mobile", "data", "qa", "backend"}:
-            continue
-        if portal == "instahyre" and not _FULLSTACK.search(title):
-            title = next((skill for pattern, skill in _SKILL_TERMS if re.search(pattern, title, re.I)), "JavaScript")
-        elif _FULLSTACK.search(title) and portal == "instahyre":
-            title = ("MERN" if re.search(r"\bmern\b", title, re.I) else "Full Stack AI"
-                     if re.search(r"\bai\b", title, re.I) else "Full Stack FastAPI" if "fastapi" in title.casefold()
-                     else "Full Stack Python" if "python" in title.casefold() else "Full Stack React")
-        result.setdefault(title.casefold(), title)
-    return list(result.values())
+    """Compatibility entry point, including all three tracks."""
+    return [s.keywords for s in compile_queries(portal, queries)]
+
+
+def plan_searches(portal, queries, locations, *, history=None, budget=24, seed=0):
+    """Interleave tracks; explore one less-tested family per track before productive queries."""
+    specs = compile_queries(portal, queries)
+    history = history or {}
+    ordered = []
+    tracks = {track: [s for s in specs if s.track == track] for track in TARGET_TITLES}
+    for items in tracks.values():
+
+        def score(s):
+            h = history.get(s.group, {})
+            return (h.get("relevant_unique", 0) + 1) / (h.get("unique", 0) + 4 * h.get("searches", 0) + 4)
+
+        items.sort(key=score, reverse=True)
+        if items:
+            explore = sorted(items, key=lambda s: (history.get(s.group, {}).get("searches", 0), s.group))
+            least = history.get(explore[0].group, {}).get("searches", 0)
+            explore = [s for s in explore if history.get(s.group, {}).get("searches", 0) == least]
+            chosen = explore[seed % len(explore)]
+            items.remove(chosen)
+            items.insert(0, chosen)
+    track_items = list(tracks.values())
+    offset = seed % len(track_items)
+    track_items = track_items[offset:] + track_items[:offset]
+    for i in range(max((len(v) for v in tracks.values()), default=0)):
+        for items in track_items:
+            if i < len(items):
+                ordered.append(items[i])
+    cities = list(dict.fromkeys(x.strip() for x in locations)) or [""]
+    pairs = []
+    for rotation in range(len(cities)):
+        for i, spec in enumerate(ordered):
+            pairs.append((spec, cities[(rotation + i + seed) % len(cities)]))
+    return pairs[: max(0, budget)]

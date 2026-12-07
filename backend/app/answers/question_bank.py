@@ -1515,6 +1515,11 @@ def resolve(ctx: QuestionContext, profile: Profile) -> Answer | None:
     q = repair_label(ctx.question)
     if not q:
         return None
+    from app.answers.candidate_answers import resolve_candidate
+    shared = resolve_candidate(ctx, profile, q)
+    if shared is not None:
+        shared.rule = "shared_candidate_evidence"
+        return shared
     label_q = _LABEL_PREFIX.sub("", q)
     is_label = len(label_q.split()) <= 8 and not _QUESTION_START.search(label_q)
     for rx, handler, label_only in _COMPILED:

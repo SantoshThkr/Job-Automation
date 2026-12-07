@@ -570,7 +570,7 @@ class FormFiller:
             return await self._fill_file(loc, f, question)
 
         prefilled = not f.is_empty and f.type not in {"checkbox"}
-        if prefilled and not overwrite_prefilled:
+        if prefilled and not overwrite_prefilled and not f.required:
             return FilledField(f, question, None, "prefilled", f"kept existing value '{f.value[:60]}'")
         if not question:
             return FilledField(f, question, None, "skipped" if not f.required else "unresolved",
@@ -585,6 +585,21 @@ class FormFiller:
                               required=f.required, max_length=f.max_length, job=self.job, portal=self.portal,
                               page_context=self.page_context, section=section or {})
         ans = await self.answerer.answer(ctx)
+        # An optional prechecked consent is still a consequential answer. Leave it blank
+        # unless supported; inability to clear it requires review rather than implicit consent.
+        from app.answers.memory_policy import consent_question
+        if (f.type == "checkbox" and not f.required and not f.is_empty and consent_question(question)
+                and (ans.value is None or ans.needs_review)):
+            cleared = await self.set_value(loc, f, "No", root=root)
+            verified, _ = await self.verify(loc, f, "No", root) if cleared else (False, "")
+            if not verified:
+                f.required = True  # unresolved checked consent must reach the central submission hold
+                ctx.required = True
+                ans.needs_review = True
+                ans.value = None
+                ans.note = "Unverified optional consent could not be cleared"
+            else:
+                return FilledField(f, question, ans, "skipped", "Left optional consent unchecked; no consent inferred")
         if f.type in {"email", "tel"} and not ans.value:  # label unreadable ("+358" dial code): the box type decides
             by_type = self._value_for_type(f)
             if by_type:
@@ -881,8 +896,6 @@ class FormFiller:
         if COVER_RX.search(label):
             return FilledField(f, question or "Cover letter", None, "unresolved" if f.required else "skipped",
                                "no cover-letter file configured")
-        if not f.is_empty:
-            return FilledField(f, question or "Resume", None, "prefilled", f"file already attached: {f.value}")
         if images_only(f.accept) or f.id in self._not_documents or (
                 PICTURE_RX.search(f"{f.label} {f.name}") and not RESUME_RX.search(label)):
             # a profile picture / avatar upload (SmartRecruiters puts one above the form): never given the résumé
@@ -944,6 +957,10 @@ class FormFiller:
             except PlaywrightError as exc:
                 log.debug("upload button opened no file chooser (%s): using the input itself", str(exc).splitlines()[0][:80])
         await loc.set_input_files(str(path))
+        attached = await loc.evaluate("el => el.files && el.files[0] ? {name: el.files[0].name, size: el.files[0].size} : null")
+        if not attached or attached.get("name") != path.name or attached.get("size") != path.stat().st_size:
+            raise PlaywrightError("Resume upload did not retain the selected local file")
+        await self._upload_settled(loc)
 
     async def _upload_settled(self, loc: Locator, timeout_s: float = 10.0) -> None:
         """Wait (bounded) for the site's own upload of a chosen file: the token field the button names is filled,

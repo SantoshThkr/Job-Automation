@@ -51,6 +51,7 @@ class MatchResult:
     ai_focus: bool = False  # frontend + AI (LLM / RAG / agents) role
     resume_category: str = "frontend"  # frontend | fullstack | ai: which resume flavour fits
     priority: str = ""  # human-readable preference note (React/Next.js first, Angular lower, ...)
+    resume_adequacy: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         from app.matching.reasons import codes_for, decided_by
@@ -128,6 +129,15 @@ def _score_title(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> 
     best_target = max((fuzz.token_set_ratio(title, _norm(t)) for t in prefs.target_titles), default=0)
     best_accept = max((fuzz.token_set_ratio(title, _norm(t)) for t in prefs.acceptable_titles), default=0)
     cat = a.title_category
+    tracks = a.requirements.get("tracks", [])
+    if tracks and a.requirements.get("duties"):
+        ctx.reasons.append("Role fit assessed from JD responsibilities: " + ", ".join(tracks))
+        if "fullstack" in tracks or "fullstack_ai" in tracks:
+            if not prefs.accept_fullstack:
+                ctx.flags.append("Full-stack responsibilities are outside configured role preferences")
+            return 80.0
+        if "frontend" in tracks:
+            return 100.0
     if cat == "fullstack":
         heavy, light = title_backend_stack(job.title)
         if heavy:
@@ -171,6 +181,9 @@ def share_evidence(a: JobAnalysis) -> str:
 def _score_ratio(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> float:
     ratio = a.frontend_ratio
     min_ratio = profile.job_preferences.min_frontend_ratio
+    if a.title_category == "fullstack" or {"fullstack", "fullstack_ai"} & set(a.requirements.get("tracks", [])):
+        ctx.reasons.append("Frontend percentage is diagnostic only for full-stack/AI responsibilities")
+        return round(100 * ratio, 1) if ratio is not None else 50.0
     if ratio is None:
         ctx.flags.append("No clear frontend/backend signal in the job description")
         return 50.0
@@ -197,8 +210,11 @@ def _score_ratio(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> 
         # kind of role and merely mentions a frontend technology. Its score alone never applies (61.5 against a
         # threshold of 60 had queued the first): below your minimum it is left out, above it the decision is yours.
         if ratio < min_ratio:
-            ctx.blockers.append(f"Title names a {a.title_category} role and the frontend focus is ≈ {pct}% (your "
-                                f"minimum is {round(min_ratio * 100)}%) - {share_evidence(a)}")
+            if a.requirements.get("tracks") == ["backend"]:
+                ctx.blockers.append("Core role mismatch: JD assigns backend/platform duties without frontend or AI-application ownership")
+            else:
+                ctx.blockers.append(f"Title names a {a.title_category} role and the frontend focus is ≈ {pct}% (your "
+                                    f"minimum is {round(min_ratio * 100)}%) - {share_evidence(a)}")
         else:
             ctx.flags.append(f"Title names a {a.title_category} role, although the description is mostly frontend "
                              f"work (≈ {pct}%)")
@@ -216,6 +232,11 @@ def _score_skills(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx,
     total = matched = 0.0
     missing_required: list[str] = []
     for s in jd_skills:
+        # Unchosen alternatives and preferences cannot dilute mandatory skill coverage.
+        if s in a.optional_skills and s not in a.required_skills:
+            if s in pskills:
+                out_matched.append(s)
+            continue
         d = skill_def(s)
         imp = _IMPORTANCE.get(d.category if d else "general", 0.5)
         w = imp * (2.0 if s in a.required_skills else 1.0)
@@ -266,39 +287,14 @@ def _score_skills(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx,
 
 
 def _score_experience(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> float:
-    years = profile.professional.total_experience_years
-    tol = profile.matching.experience_tolerance_years
-    lo, hi = a.experience_min, a.experience_max
-    if years is None:
-        ctx.flags.append("Your total experience is not set in profile.json")
-        return 60.0
-    cap = re.search(r"\b(?:maximum(?: of)?|no more than|at most)\s+(\d+(?:\.\d+)?)\s*(?:years?|yrs?)"
-                    r"(?:['’]?\s+(?:of\s+)?(?:(?:total|professional|work|overall) experience|experience(?=\s*(?:[.;,\n]|$))))",
-                    job.description + "\n" + job.experience_text, re.I)
-    if cap and years > float(cap[1]):
-        ctx.blockers.append(f"Explicit maximum of {cap[1]} years of experience; you have {years:g}")
-        return 0.0
-    if lo is None and hi is None:
-        ctx.reasons.append("Experience requirement not stated")
-        return 70.0
-    lo = lo or 0.0
-    req = f"{lo:g}-{hi:g}" if hi is not None else f"{lo:g}+"
-    if a.experience_note and not a.experience_conflict:
-        ctx.reasons.append(a.experience_note)
-    if years < lo:
-        gap = lo - years
-        if gap > tol:
-            ctx.blockers.append(f"Requires {req} years; you have {years:g}")
-            return 0.0
-        ctx.reasons.append(f"Experience: requires {req} yrs, you have {years:g} (slightly under)")
-        return 100 - gap / max(tol, 0.5) * 40
-    if hi is not None and years > hi:
-        if a.experience_conflict:
-            ctx.reasons.append(a.experience_note + "; a lower advertised range is acceptable")
-        ctx.reasons.append(f"Experience: requires {req} yrs, you have {years:g} (above range)")
-        return 100.0
-    ctx.reasons.append(f"Experience: requires {req} yrs, you have {years:g}")
-    return 100.0
+    from app.matching.requirements import analyze_requirements, evaluate_experience
+    req = analyze_requirements(job)
+    blockers, flags, checks = evaluate_experience(req, profile)
+    ctx.blockers.extend(blockers)
+    ctx.flags.extend(flags)
+    a.requirements["experience_checks"] = checks
+    ctx.reasons.append("Experience evaluated by overall/frontend/backend/full-stack/framework/AI axis")
+    return 0.0 if blockers else 70.0 if flags or not checks else 100.0
 
 
 def _score_seniority(profile: Profile, a: JobAnalysis, ctx: _Ctx) -> float:
@@ -388,35 +384,38 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
         job = replace(job, title=declared[1], description=description)
         analysis = None
     a = analysis or analyze_job(job)
-    documented = set().union(*(resume_skills(r) for r in profile.resumes)) & set(a.skills)
+    from app.answers.knowledge import CandidateKnowledge
+    knowledge = CandidateKnowledge(profile)
+    documented = set().union(*(resume_skills(r) for r in profile.resumes))
+    documented |= set().union(*(fact.skills for fact in knowledge.facts if fact.kind in {"resume_skill", "resume_project"}))
+    documented &= set(a.skills) | {"Claude Code", "Cursor", "GitHub Copilot", "Storybook", "Agile"}
     additional = sorted(documented - set(_profile_skill_map(profile)))
     if additional:
         skills = profile.skills.model_copy(update={"secondary": [*profile.skills.secondary, *additional]})
         profile = profile.model_copy(update={"skills": skills})
-    # A posting that accepts FastAPI / Flask / Django needs one of the three.
-    # Keep a separately stated mandatory requirement even if it also appears in an alternative.
-    skill_choices = r"\b(?:FastAPI|Flask|Django|Express|NestJS|MySQL|PostgreSQL|Firebase|Supabase|Python|Node\.?js|Java)\b"
-    alternatives = re.compile(skill_choices + r"(?:(?:\s*,\s*(?:or\s+)?|\s*/\s*|\s+or\s+)" + skill_choices + r")+", re.I)
-    # "Python (FastAPI, Flask, Django) or Node.js" offers implementation paths.
-    choice_text = re.sub(r"\b(Python|Node\.?js)\s*\((" + skill_choices +
-                         r"(?:\s*,\s*" + skill_choices + r")*)\)\s+or\s+(" + skill_choices + r")",
-                         r"\1, \2 or \3", job.description, flags=re.I)
-    if alternatives.search(choice_text):
-        groups = [m for m in alternatives.finditer(choice_text)
-                  if re.search(r"/|\bor\b", m[0], re.I) or
-                  re.match(r",?\s*or similar\b", choice_text[m.end():], re.I)]
-        others = choice_text
-        for group in reversed(groups):
-            others = others[:group.start()] + others[group.end():]
-        independently_required = analyze_job(replace(job, description=others, skills=[])).required_skills
-        required = set(a.required_skills)
-        mine = set(_profile_skill_map(profile))
-        for match in groups:
-            group = match[0]
-            options = {canonicalize(s) for s in re.findall(skill_choices, group, re.I)}
-            if options & mine:
-                required -= options - mine - independently_required
-        a = replace(a, required_skills=required)
+    from app.matching.requirements import analyze_requirements, evaluate_obligations
+    obligations = analyze_requirements(job)
+    mine = set(_profile_skill_map(profile))
+    from app.answers.topics import precise_topics
+    mine.update(topic for skill in profile.skills.all for topic in precise_topics(skill))
+    mine.update(s for s in profile.skills.all if s == "Apollo Client")
+    from app.candidate import CandidateEvidence
+    shared = CandidateEvidence(profile)
+    mine.update(shared.confirmed_skills("professional") | shared.confirmed_skills("general"))
+    mine -= shared.denied_skills("professional")
+    required, optional = set(), set()
+    for ob in obligations.obligations:
+        if ob.strength == "required":
+            best = min(ob.paths, key=lambda path: (len(set(path) - mine), len(path)))
+            required.update(best)
+            optional.update(ob.skills - set(best))
+        elif ob.strength == "preferred":
+            optional.update(ob.skills)
+    a = replace(a, required_skills=required, optional_skills=optional - required,
+                requirements=obligations.to_dict())
+    if obligations.tracks:
+        category = "fullstack" if {"fullstack", "fullstack_ai"} & set(obligations.tracks) else obligations.tracks[0]
+        a = replace(a, title_category=category)
     ctx = _Ctx()
     matched: list[str] = []
     missing: list[str] = []
@@ -486,108 +485,18 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
         ctx.blockers.append(f"Salary up to {a.salary_max_lpa:g} LPA is below your minimum {prefs.min_salary_lpa:g} LPA")
     if a.jd_length < 150 and a.title_category != "frontend":
         ctx.flags.append("Very short job description")
-    # Mandatory skills of another platform that you do not list: "Staff Frontend Engineer - Mobile" requires React
-    # Native, Android and iOS; "React GenAI Developer" requires Java, Hibernate and Spring Boot. (Small tools a
-    # description also lists as required - jQuery, Bootstrap, a test runner - are not what this is about.)
-    foreign: dict[str, list[str]] = {}
-    for skill in missing:
-        d = skill_def(skill)
-        if d is not None and d.category == "mobile":
-            foreign.setdefault("mobile", []).append(skill)
-        elif skill in _HEAVY_BACKEND_SKILLS:
-            foreign.setdefault("backend", []).append(skill)
-    if re.search(r"\b(?:SFCC|Salesforce Commerce Cloud)\b", job.title, re.I) and re.search(
-            r"(?:years? of experience|hands.on experience)[^.\n]{0,75}Salesforce Commerce Cloud", job.description, re.I):
-        if not any("sfcc" in x.lower() or "salesforce commerce cloud" in x.lower() for x in profile.skills.all):
-            ctx.flags.append("Verify the employer's required experience developing Salesforce Commerce Cloud applications")
-    named_requirements = sorted(set(missing) & {"Amazon QuickSight", "Kiro", "Supabase"})
-    if named_requirements:
-        ctx.flags.append("Verify experience with the explicitly required tools: " + ", ".join(named_requirements))
-    for family, skills in foreign.items():
-        if len(skills) >= 2:
-            ctx.flags.append(f"The description requires {', '.join(skills[:4])} ({family}) - not among your skills")
-
+    req_blockers, req_flags, checks = evaluate_obligations(obligations, profile, mine, knowledge.facts)
+    ctx.blockers.extend(req_blockers)
+    ctx.flags.extend(req_flags)
+    a.requirements["skill_checks"] = checks
+    a.requirements["eligibility_policy"] = {
+        "scope": "job suitability only; screening facts and submission authorization remain separate",
+        "screening_answers_assessed": False,
+        "submission_authorization_assessed": False,
+        "transferable_support": [c for c in checks if c.get("classification") == "transferable_support"],
+        "missing_evidence": [c for c in checks if c.get("classification") in {"missing_evidence", "ambiguous_employer_requirement"}],
+    }
     ratio = a.frontend_ratio
-    mine = set(_profile_skill_map(profile))
-    min_ratio = prefs.min_frontend_ratio
-    if a.title_category in {"generic", "other"}:
-        heavy_req = sorted(x for x in a.required_skills if x in _HEAVY_BACKEND_SKILLS)
-        not_mine = [x for x in heavy_req if x not in mine]
-        if not_mine and (ratio is None or ratio < min_ratio):
-            # "Software Developer – Unity" (.NET), "Senior Software Engineer" (Java), "Drupal Developer" (PHP): a
-            # generic title over a stack you do not list, and not frontend work - not a decision to put to you
-            ctx.blockers.append(f"Not a frontend role: a generic title whose description centres on "
-                                f"{', '.join(not_mine)} (not among your skills); frontend focus ≈ "
-                                f"{round((ratio or 0) * 100)}% - {share_evidence(a)}")
-        elif heavy_req and (ratio or 0) < 0.6:
-            ctx.flags.append(f"Generic title; the description centres on {', '.join(heavy_req)}")
-    if (a.title_category == "fullstack" and not ctx.heavy_stack and ratio is not None
-            and min_ratio - 0.2 <= ratio < min_ratio):
-        # React + Node.js / Python full-stack roles measure 35-50 % frontend: their backend is in your own stack
-        # (listed in your skills, "React + Node.js Developer" among your acceptable titles) - not "backend-heavy"
-        req = set(a.required_skills)
-        if "Node.js" in mine:
-            mine = mine | {"Express"}  # (Node.js's own web layer; heavier frameworks - NestJS - must be yours to count)
-        foreign_req = sorted(s for s in req if s not in mine and (
-            s in _PLATFORMS or ((d := skill_def(s)) is not None and d.category in {"data", "mobile"})))
-        own = sorted(req & _PLATFORMS & mine)
-        core = sorted(req & _FRONTEND_CORE & mine)
-        foreign_platforms = [s for s in foreign_req if s in _PLATFORMS]
-        if foreign_platforms and ratio < min_ratio - 0.1:
-            # clearly backend-leaning (under 40 %) and built on a backend platform you do not list (.NET, Java, Django
-            # ...): left out, like a generic title over the same stack. (40-50 %, nearly balanced: yours to decide.)
-            ctx.flags = [f for f in ctx.flags if not f.startswith("Full-stack role is backend-heavy")]
-            ctx.blockers.append(f"Backend-heavy full-stack role: frontend focus ≈ {round(ratio * 100)}% (your minimum "
-                                f"is {round(min_ratio * 100)}%) and the backend requires {', '.join(foreign_platforms)} "
-                                f"(not among your skills) - {share_evidence(a)}")
-        elif core and own and not foreign_req and ratio >= min_ratio - 0.15:
-            ctx.flags = [f for f in ctx.flags if not f.startswith("Full-stack role is backend-heavy")]
-            ctx.reasons.append(f"Full-stack role whose backend is in your own stack ({', '.join(own)}) with "
-                               f"{', '.join(core)} required: frontend ≈ {round(ratio * 100)}% - accepted")
-        elif foreign_req:
-            ctx.flags = [f"{f[:-1]}; not among your skills: {', '.join(foreign_req[:4])})"
-                         if f.startswith("Full-stack role is backend-heavy") and f.endswith(")") else f for f in ctx.flags]
-    if (a.title_category == "fullstack" and not a.required_skills & _FRONTEND_CORE
-            and a.optional_skills & _FRONTEND_CORE and a.required_skills & _PLATFORMS
-            and re.search(r"cloud-based applications and pipelines|cloud migration", job.description, re.I)):
-        ctx.blockers.append("Cloud role: the required stack is backend and the posting lists web technologies as preferred")
-    supported_fullstack = False
-    if a.title_category == "fullstack" and prefs.accept_fullstack and not ctx.heavy_stack:
-        duty = r"\b(?:build|develop|implement|maintain|design)(?:ing)?\b[^.\n;]{0,70}"
-        frontend_duty = re.search(duty + r"\b(?:React|Angular|Next\.js|user interfaces?|front[ -]?end)\b", job.description, re.I)
-        backend_duty = re.search(duty + r"\b(?:APIs?|back[ -]?end|server[ -]side)\b", job.description, re.I)
-        req = set(a.required_skills)
-        explicit_stack = (job.title != card_title and re.search(r"deep frontend experience|responsive user interfaces",
-                                                             job.description, re.I))
-        if (((frontend_duty and backend_duty) or explicit_stack) and req & mine & _FRONTEND_CORE and req & mine & _PLATFORMS
-                and not (req & _PLATFORMS - mine)):
-            ctx.flags = [flag for flag in ctx.flags if not flag.startswith("Full-stack role is backend-heavy")]
-            ctx.blockers = [b for b in ctx.blockers if not b.startswith("Backend-heavy full-stack role: frontend focus")]
-            supported_fullstack = True
-            ctx.reasons.append("Description assigns both frontend and API development using your stack")
-    if a.title_category in {"generic", "fullstack", "other"}:
-        framework_req = re.search(r"(?:proven|required|mandatory) experience with (?:ML/DL )?frameworks (?:like|such as) "
-                                  r"(PyTorch or TensorFlow)", job.description, re.I)
-        if framework_req and not any(canonicalize(s) in mine for s in ("PyTorch", "TensorFlow")):
-            ctx.flags.append(f"Posting explicitly asks for experience with {framework_req[1]}; neither is documented")
-        model_work = re.search(r"\b(?:train(?:ing)?|fine[- ]tun(?:e|ing)|evaluat(?:e|ing))\s+(?:and\s+\w+\s+)?"
-                               r"(?:machine learning |deep learning |language |ML |foundation )?models?\b",
-                               job.description, re.I)
-        if model_work and len(a.frontend_skills) <= 1:
-            ctx.flags.append("Model training or evaluation responsibilities with little evidence of frontend work")
-        # Compare the work assigned in the responsibilities section. A long skills list alone can
-        # make an infrastructure-heavy job look like frontend engineering.
-        duties = re.search(r"(?:key\s+)?responsibilities\s*:?\s*\n(.*?)(?=\n[^\n]{0,20}(?:skills|qualifications|requirements)\b|\Z)",
-                           job.description, re.I | re.S)
-        if duties:
-            lines = duties.group(1).splitlines()
-            front = sum(bool(re.search(r"front[ -]?end|\bUI\b|interfaces?|\bReact\b|Next\.js", line, re.I))
-                        for line in lines)
-            back = sum(bool(re.search(r"back[ -]?end|databases?|cloud (?:services|infrastructure)|serverless",
-                                      line, re.I)) for line in lines)
-            if back >= 3 and back > front and not supported_fullstack:
-                ctx.flags.append(f"Responsibilities include {back} backend or infrastructure duties and {front} "
-                                 "frontend duties. Check the frontend share.")
     language = re.search(r"business.level (Japanese|German|French|Spanish|Mandarin) communication assessment",
                          job.description, re.I)
     if language and not any(language[1].casefold() in name.casefold() for name in profile.professional.languages):
@@ -610,16 +519,13 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
                                                     job.description, re.I):
         ctx.blockers.append("Management role: the description assigns leadership of engineering teams")
     _employment_and_kind(job, a, ctx)
-    if ctx.heavy_stack:
-        pct = round((ratio or 0) * 100)
-        if ratio is None or ratio < 0.6:
-            ctx.blockers.append(f"Backend-heavy full-stack role ({'/'.join(ctx.heavy_stack)} + frontend, frontend ≈ "
-                                f"{pct}%)")
-        else:
-            ctx.flags.append(f"{'/'.join(ctx.heavy_stack)} full-stack title, but the description is frontend-heavy "
-                             f"(≈ {pct}%)")
-
-    score = round(sum(breakdown[k] * w for k, w in WEIGHTS.items()), 1)
+    weights = dict(WEIGHTS)
+    if a.title_category == "fullstack" or {"fullstack", "fullstack_ai"} & set(obligations.tracks):
+        # FE share is irrelevant to eligibility for these tracks; normalize the remaining fit components.
+        weights.pop("frontend_ratio")
+    normalizer = sum(weights.values())
+    a.requirements["scoring_weights"] = {k: round(v / normalizer, 4) for k, v in weights.items()}
+    score = round(sum(breakdown[k] * w for k, w in weights.items()) / normalizer, 1)
     adjust, priority, ai_focus = _preference(job, a)
     if adjust:
         score = round(max(0.0, min(100.0, score + adjust)), 1)
@@ -633,6 +539,15 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
     else:
         decision = Decision.MANUAL_REVIEW
 
+    a.requirements["track_assessments"] = {
+        track: {"assigned": track in obligations.tracks,
+                "candidate_evidence": bool(mine & {"React", "Angular", "Vue", "Next.js"}) if track == "frontend" else
+                    bool(mine & {"React", "Angular", "Vue", "Next.js"}) and bool(mine & {"Python", "Node.js", "FastAPI"}) if track == "fullstack" else
+                    bool(mine & {"React", "Angular", "Vue", "Next.js"}) and bool(mine & {"Python", "Node.js", "FastAPI"}) and bool(mine & {"RAG", "AI Agents", "OpenAI API"}),
+                "decision": decision.value if track in obligations.tracks else "NOT_ASSIGNED",
+                "constraints": list(dict.fromkeys(ctx.blockers + ctx.flags)) if track in obligations.tracks else []}
+        for track in ("frontend", "fullstack", "fullstack_ai")
+    }
     category = a.title_category if a.title_category in {"frontend", "fullstack", "backend"} else (
         "frontend" if (a.frontend_ratio or 0) >= 0.6 else "fullstack")
     resume_category = "ai" if ai_focus else ("fullstack" if category in {"fullstack", "backend"}
@@ -730,7 +645,7 @@ def _preference(job: JobInput, a: JobAnalysis) -> tuple[float, str, bool]:
     ai_mentions = sum(n for s, n in a.skills.items() if (d := skill_def(s)) and d.category == "ai")
     frontendish = a.title_category in {"frontend", "fullstack"} or (a.frontend_ratio or 0) >= 0.5
     ai_in_title = bool(re.search(r"\bai\b|\bgen\s?ai\b|\bllm\b|\bml\b", job.title or "", re.I))
-    ai_focus = frontendish and (ai_mentions >= 3 or (ai_in_title and ai_mentions >= 1))
+    ai_focus = "fullstack_ai" in a.requirements.get("tracks", [])
     adjust, notes = 0.0, []
     if _REACT_TITLE.search(job.title or ""):
         adjust += 3
@@ -750,22 +665,8 @@ def _preference(job: JobInput, a: JobAnalysis) -> tuple[float, str, bool]:
 def preferences_rev(profile: Profile) -> str:
     """A short fingerprint of everything in your profile that decides whether a job is relevant. It is stored with
     every decision, so a job skipped under older preferences can be told apart and looked at again."""
-    import hashlib
-    import json
-
-    wp = profile.work_preferences
-    data = {
-        "matcher_version": 5,
-        "job": profile.job_preferences.model_dump(mode="json"),
-        "matching": profile.matching.model_dump(mode="json"),
-        "work": {"locations": sorted(p.strip().lower() for p in wp.preferred_locations), "remote": wp.open_to_remote,
-                 "hybrid": wp.open_to_hybrid, "onsite": wp.open_to_onsite, "relocate": wp.willing_to_relocate},
-        "years": profile.professional.total_experience_years,
-        "education_years": sorted(e.end_year for e in profile.professional.education if e.end_year),
-        "authorized_countries": sorted(wp.authorized_countries),
-        "skills": [sorted(s.lower() for s in profile.skills.primary), sorted(s.lower() for s in profile.skills.secondary)],
-    }
-    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:12]
+    from app.candidate import CandidateEvidence
+    return CandidateEvidence(profile).revision()[:12]
 
 
 def skip_reason(result: MatchResult, apply_threshold: float) -> str:

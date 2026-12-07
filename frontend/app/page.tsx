@@ -34,12 +34,13 @@ function runSummary(stats: Record<string, number>): string {
 }
 
 export default function DashboardPage() {
-  const stats = usePoll(api.stats, 4000);
-  const agent = usePoll(api.agent, 2000);
-  const events = usePoll(() => api.events(30), 4000);
-  const profile = usePoll(api.profile, 15000);
-  const recent = usePoll(() => api.jobs({ applications_only: true, sort: "updated", page_size: 8 }), 5000);
-  const runs = usePoll(() => api.runs(8), 10000);
+  const agent = usePoll(api.agent, 3000);
+  const active = agent.data?.alive ?? true;
+  const stats = usePoll(api.stats, active ? 4000 : 30000);
+  const events = usePoll((signal) => api.events(30, signal), active ? 4000 : 30000);
+  const profile = usePoll(api.profile, active ? 15000 : 30000);
+  const recent = usePoll((signal) => api.jobs({ applications_only: true, sort: "updated", page_size: 8 }, signal), active ? 5000 : 30000);
+  const runs = usePoll((signal) => api.runs(8, signal), active ? 10000 : 30000);
   const [openRun, setOpenRun] = useState<number | null>(null);
 
   const refreshAll = () => {

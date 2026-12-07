@@ -29,10 +29,8 @@ export function NeedsYouCard({ item, onChange }: { item: NeedsYouItem; onChange:
   const { busy, error, run } = useAction();
 
   const act = (action: string, extra: Record<string, unknown> = {}) => async () => {
-    if (action === "retry" && item.submit_attempted && !window.confirm(
-      "A submit was already attempted for this job. Check on the site that it did not go through, then retry?")) return;
-    const res = await run(() => api.jobAction(item.job_id, action, action === "retry" && item.submit_attempted
-      ? { force: true, ...extra } : extra));
+    if (action === "retry" && item.submit_attempted) return;
+    const res = await run(() => api.jobAction(item.job_id, action, extra));
     if (res) onChange();
   };
 
@@ -71,7 +69,7 @@ export function NeedsYouCard({ item, onChange }: { item: NeedsYouItem; onChange:
           </h3>
           <div className="muted small">Updated {fmtDate(item.updated_at)}{item.step && ` · step: ${item.step}`}</div>
         </div>
-        {item.stop_kind === "unconfirmed" ? (
+        {item.submit_attempted || item.stop_kind === "unconfirmed" ? (
           <div className="row">
             <a className="btn small" href={safeHref(item.final_url || item.url)} target="_blank" rel="noopener noreferrer">
               Open submitted page
@@ -95,6 +93,7 @@ export function NeedsYouCard({ item, onChange }: { item: NeedsYouItem; onChange:
       <dl className="kv small" style={{ marginTop: 10 }}>
         <dt>Why it stopped</dt><dd>{item.why}</dd>
         <dt>Exact problem</dt><dd>{item.problem || "—"}</dd>
+        {item.hold_category && <><dt>Action needed</dt><dd>{item.hold_category.replaceAll("_", " ")}</dd></>}
         <dt>When you continue</dt><dd>{item.resume_note}</dd>
         {!!item.evidence?.length && (<><dt>Evidence seen</dt><dd>{item.evidence.join(" · ")}</dd></>)}
       </dl>

@@ -134,6 +134,7 @@ async def test_ai_cannot_override_blockers(profile):
 
 async def test_ai_disagreement_downgrades_apply_to_review(profile):
     p = profile.model_copy(deep=True)
+    p.skills.secondary.append("SCSS")  # keep this test about AI disagreement, with required skills documented
     p.matching.use_ai = True
     p.matching.ai_for_ambiguous_only = False
     jd = next(j for j in JDS if j["id"] == "senior_react_bangalore")

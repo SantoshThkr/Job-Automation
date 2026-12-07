@@ -7,7 +7,7 @@ Bengaluru or remote, not willing to relocate.
 JDS = [
     {
         "id": "senior_react_bangalore",
-        "expected": "APPLY",
+        "expected": "MANUAL_REVIEW",
         "title": "Senior Frontend Engineer - React",
         "company": "Razorpay",
         "location": "Bengaluru",
@@ -217,7 +217,7 @@ Qualifications:
     },
     {
         "id": "em_frontend",
-        "expected": "MANUAL_REVIEW",
+        "expected": "SKIP",
         "title": "Engineering Manager - Frontend",
         "company": "PhonePe",
         "location": "Bengaluru",

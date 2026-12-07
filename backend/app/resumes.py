@@ -49,12 +49,13 @@ def _document_skills(path: Path, modified_ns: int, size: int) -> frozenset[str] 
     if path.suffix.lower() != ".pdf":
         return None
     try:
-        reader = PdfReader(path)
+        from app.answers.resume_evidence import _document
+        _digest, pages = _document(str(path), modified_ns, size)
         listed = set()
-        for page in reader.pages:
+        for text in pages:
             # PDF text wraps skill lists across lines. Join comma continuations before
             # interpreting headings, including parenthetical integration-only examples.
-            text = re.sub(r",[^\S\n]*\n\s*(?!\n)", ", ", page.extract_text() or "")
+            text = re.sub(r",[^\S\n]*\n\s*(?!\n)", ", ", text)
             for line in text.splitlines():
                 heading, colon, items = line.strip().partition(":")
                 if colon and re.fullmatch(r"front[ -]?end|back[ -]?end(?:/integration)?|generative ai|databases|"
@@ -75,7 +76,10 @@ def resume_skills(resume: ResumeEntry) -> frozenset[str]:
     return _document_skills(path, stat.st_mtime_ns, stat.st_size) or frozenset()
 
 
-def rank_resumes(profile: Profile, category: str, skills: list[str], required: list[str]) -> list[dict]:
+def rank_resumes(profile: Profile, category: str, skills: list[str], required: list[str], *, job=None, analysis=None) -> list[dict]:
+    if job is not None:
+        from app.resume_selection import rank_documents
+        return rank_documents(profile, job, analysis or {})
     wanted = {canonicalize(s) for s in skills}
     mandatory = {canonicalize(s) for s in required}
     ranked = []

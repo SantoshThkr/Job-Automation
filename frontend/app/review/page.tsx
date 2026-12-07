@@ -11,9 +11,9 @@ import { PORTAL_LABEL, uniqueById } from "@/lib/format";
 
 export default function ReviewPage() {
   const [showParked, setShowParked] = useState(false);
-  const agent = usePoll(api.agent, 2000);
-  const decide = usePoll(() => api.jobs({ status: "REVIEW_PENDING", sort: "score", page_size: 100 }), 5000);
-  const needs = usePoll(() => api.needsYou(showParked), 5000, [showParked]);
+  const agent = usePoll(api.agent, 3000);
+  const decide = usePoll((signal) => api.jobs({ status: "REVIEW_PENDING", sort: "score", page_size: 100 }, signal), agent.data?.alive === false ? 30000 : 5000);
+  const needs = usePoll((signal) => api.needsYou(showParked, signal), agent.data?.alive === false ? 30000 : 5000, [showParked]);
   const refresh = () => { agent.refresh(); decide.refresh(); needs.refresh(); };
 
   // One card per job: job_id is the record's primary key (the API returns each waiting job once). Should it ever

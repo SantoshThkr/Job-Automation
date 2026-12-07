@@ -65,7 +65,9 @@ def _fit(sentences: list[str], budget: Budget) -> str:
         out.append(s)
     if not out and sentences:
         first = re.sub(r"\s+", " ", sentences[0]).strip()
-        out = [first[: budget.max_chars].rsplit(" ", 1)[0].rstrip(",;") + ("." if len(first) > budget.max_chars else "")]
+        out = [
+            first[: budget.max_chars].rsplit(" ", 1)[0].rstrip(",;") + ("." if len(first) > budget.max_chars else "")
+        ]
     return " ".join(out)
 
 
@@ -107,14 +109,21 @@ class Composer:
     def __init__(self, knowledge: CandidateKnowledge) -> None:
         self.k = knowledge
 
-    def compose(self, category: Category, question: str, job: JobInput | None, budget: Budget,
-                skills: list[str] | None = None) -> Composed | None:
+    def compose(
+        self, category: Category, question: str, job: JobInput | None, budget: Budget, skills: list[str] | None = None
+    ) -> Composed | None:
         fn = {
-            Category.WHY_ROLE: self._why_role, Category.WHY_COMPANY: self._why_company,
-            Category.WHY_HIRE: self._why_hire, Category.STRENGTHS: self._strengths,
-            Category.TECHNICAL_EXPERIENCE: self._technical, Category.EXPERIENCE: self._experience,
-            Category.CURRENT_RESPONSIBILITIES: self._responsibilities, Category.PROJECT_EXPERIENCE: self._project,
-            Category.ACHIEVEMENT: self._achievement, Category.CAREER_GOALS: self._goals, Category.ABOUT: self._about,
+            Category.WHY_ROLE: self._why_role,
+            Category.WHY_COMPANY: self._why_company,
+            Category.WHY_HIRE: self._why_hire,
+            Category.STRENGTHS: self._strengths,
+            Category.TECHNICAL_EXPERIENCE: self._technical,
+            Category.EXPERIENCE: self._experience,
+            Category.CURRENT_RESPONSIBILITIES: self._responsibilities,
+            Category.PROJECT_EXPERIENCE: self._project,
+            Category.ACHIEVEMENT: self._achievement,
+            Category.CAREER_GOALS: self._goals,
+            Category.ABOUT: self._about,
             Category.COVER_LETTER: self._cover_letter,
         }.get(category)
         if fn is None:
@@ -136,7 +145,7 @@ class Composer:
         skills, ss = self._skills(job)
         if not skills:
             return "", []
-        text = (f"{years} of frontend experience with {skills}" if years else f"hands-on experience with {skills}")
+        text = f"{years} of frontend experience with {skills}" if years else f"hands-on experience with {skills}"
         return text, ys + ss
 
     # ------------------------------------------------------------ categories
@@ -152,8 +161,10 @@ class Composer:
         jd_themes = self.k.themes(job, limit=2, jd_only=True)
         team = f"the {job.company} team" if job and job.company else "your team"
         if jd_themes:
-            s.append(f"Its focus on {_join([t for t, _ in jd_themes])} is work I have done, and I would like to bring "
-                     f"that experience to {team}.")
+            s.append(
+                f"Its focus on {_join([t for t, _ in jd_themes])} is work I have done, and I would like to bring "
+                f"that experience to {team}."
+            )
             src += [k for _, keys in jd_themes for k in keys]
         elif themes:
             s.append(f"I would like to bring my experience in {themes} to {team}.")
@@ -199,7 +210,7 @@ class Composer:
         s = [f"My key strengths are {skills}" + (f", together with {themes}." if themes else ".")]
         years, ys = self.k.total_years_phrase()
         if years:
-            s.append(f"I have applied them over {years} of building production web applications.")
+            s.append(f"I have applied them during my {years} of professional software work.")
         return Composed(_fit(s, b), _dedupe(ss + ts + ys), 0.88)
 
     def _technical(self, q: str, job: JobInput | None, b: Budget, skills: list[str]) -> Composed | None:
@@ -209,16 +220,18 @@ class Composer:
         if not self.k.has_skill(skill):
             return None  # you have not listed it: only you can say whether you know it
         if skill in {"Python", "FastAPI", "RAG", "LangChain", "AI Agents", "Qdrant", "OpenAI API"} and any(
-                skill in f.skills for f in self.k.project_facts()):
+            skill in f.skills for f in self.k.project_facts()
+        ):
             return self._project(q, job, b, skills)
         yrs, ysrc = self.k.skill_years(skill)
-        if not any(key.startswith("skills.years") for key in ysrc):
-            yrs, ysrc = None, []
         roles = self.k.roles_using(skill)
         src = list(ysrc) or ["skills.primary"]
         depth = "hands-on experience" if roles else "experience"  # no dated role: do not overstate it
-        lead = f"I have {fmt_years(yrs)} years of {depth} with {skill}" if yrs and yrs >= 0.5 else \
-            f"I have {depth} with {skill}"
+        lead = (
+            f"I have {fmt_years(yrs)} years of {depth} with {skill}"
+            if yrs and yrs >= 0.5
+            else f"I have {depth} with {skill}"
+        )
         if roles:
             names = _join(list(dict.fromkeys(w.company for _, w in roles[:2])))
             lead += f", including at {names}"
@@ -231,13 +244,22 @@ class Composer:
                 s.append(sent)
                 src.append(f"professional.work_history[{i}]")
         if len(s) == 1:
-            facts = sorted((f for f in self.k.facts if f.kind in {"highlight", "summary"}
-                            and re.search(rf"(?<![\w.]){re.escape(skill)}(?![\w])", f.text, re.I)),
-                           key=lambda f: f.kind != "highlight")
+            facts = sorted(
+                (
+                    f
+                    for f in self.k.facts
+                    if f.kind in {"highlight", "summary"}
+                    and re.search(rf"(?<![\w.]){re.escape(skill)}(?![\w])", f.text, re.I)
+                ),
+                key=lambda f: f.kind != "highlight",
+            )
             if facts:
                 f = facts[0]
-                text = f.text if f.kind == "highlight" else next(
-                    (x for x in re.split(r"(?<=[.!?])\s+", f.text) if skill.lower() in x.lower()), f.text)
+                text = (
+                    f.text
+                    if f.kind == "highlight"
+                    else next((x for x in re.split(r"(?<=[.!?])\s+", f.text) if skill.lower() in x.lower()), f.text)
+                )
                 text = text.rstrip(".")
                 if re.match(r"^(?:strong\s+|solid\s+|hands[\s-]on\s+)?experience\b", text, re.I):
                     if yrs is None and not roles:
@@ -255,8 +277,11 @@ class Composer:
         if not years and not roles:
             return None
         title = self.k.profile.professional.current_title
-        s = [f"I have {years} of professional experience" + (f", including work as {title}" if title else "") + "."
-             if years else f"My experience includes work as {title}."]
+        s = [
+            f"I have {years} of professional experience" + (f", including work as {title}" if title else "") + "."
+            if years
+            else f"My experience includes work as {title}."
+        ]
         src = ys + (["professional.current_title"] if title else [])
         if b.size != "short":
             names = _join([w.company for _, w in roles[:3]])
@@ -283,11 +308,29 @@ class Composer:
 
     def _project(self, q: str, job: JobInput | None, b: Budget, _s) -> Composed | None:
         facts = self.k.project_facts()
+        scoped = bool(re.search(r"professional|production|client|at work", q, re.I))
+        if scoped:
+            facts = [f for f in facts if f.scope == "professional" or f.kind == "role"]
+        scope_confirmation = False
+        if re.search(r"production", q, re.I):
+            production = [
+                f
+                for f in facts
+                if f.kind == "resume_project"
+                and "production" in self.k.resume_projects[f.key].get("context", "").lower()
+            ]
+            if production:
+                facts = production
+            else:
+                scope_confirmation = True
         if not facts:
             return None
         jd_rank = self.k.relevant_facts(job, {f.kind for f in facts}, limit=10)
         from app.answers.intent import question_skills
+
         focus = set(question_skills(q))
+        if scoped and focus and not any(f.skills & focus for f in facts):
+            return None
         ranked = [f for f in jd_rank if f in facts]
         best = max(ranked or facts, key=lambda f: len(f.skills & focus))
         if best.kind == "resume_project":
@@ -296,13 +339,20 @@ class Composer:
             if sentences:
                 context = "my personal project " if "personal" in claim.get("context", "").lower() else ""
                 sentences[0] = f"On {context}{claim['name']}, " + sentences[0]
-            return Composed(_fit(sentences, b), [best.key], 0.84,
-                            note="from candidate-supplied resume project; no tenure inferred")
+            return Composed(
+                _fit(sentences, b),
+                [best.key],
+                0.84,
+                note="from candidate-supplied resume project; no tenure inferred"
+                + ("; production scope requires user confirmation" if scope_confirmation else ""),
+            )
         if best.kind == "project":
             idx = int(re.search(r"\[(\d+)\]", best.key).group(1))
             pj = self.k.profile.projects[idx]
-            s = [f"{('At ' + pj.company + ', I worked on ') if pj.company else 'I worked on '}"
-                 f"{pj.name or 'a project'}: {pj.description.rstrip('.')}."]
+            s = [
+                f"{('At ' + pj.company + ', I worked on ') if pj.company else 'I worked on '}"
+                f"{pj.name or 'a project'}: {pj.description.rstrip('.')}."
+            ]
             if pj.technologies:
                 s.append(f"It used {_join(pj.technologies[:5])}.")
             if pj.outcome:
@@ -312,8 +362,9 @@ class Composer:
         sents = _work_sentences(self.k, idx, 3)
         if not sents:
             return None
-        return Composed(_fit(sents, b), [best.key], 0.78, note="based on your role summary (no specific project in "
-                                                                "your profile)")
+        return Composed(
+            _fit(sents, b), [best.key], 0.78, note="based on your role summary (no specific project in your profile)"
+        )
 
     def _achievement(self, q: str, job: JobInput | None, b: Budget, _s) -> Composed | None:
         ach = self.k.achievements()
@@ -329,8 +380,10 @@ class Composer:
             return None
         target = next((t for t in prefs if re.search(r"senior|lead", t, re.I)), prefs[0])
         ai = any("AI-powered" in t for t, _ in self.k.themes(None, limit=10))
-        s = [f"My goal is to keep growing as a {target}, building scalable, high-performance products with {skills}"
-             + (", and to keep delivering AI-powered features." if ai else ".")]
+        s = [
+            f"My goal is to keep growing as a {target}, building scalable, high-performance products with {skills}"
+            + (", and to keep delivering AI-powered features." if ai else ".")
+        ]
         return Composed(_fit(s, b), ["job_preferences.target_titles"] + ss, 0.8)
 
     def _about(self, q: str, job: JobInput | None, b: Budget, _s) -> Composed | None:
@@ -342,8 +395,11 @@ class Composer:
 
     def _cover_letter(self, q: str, job: JobInput | None, b: Budget, _s) -> Composed | None:
         parts, src = [], []
-        for c in (self._about(q, job, Budget("medium", 600), []), self._why_role(q, job, Budget("medium", 400), []),
-                  self._why_hire(q, job, Budget("medium", 500), [])):
+        for c in (
+            self._about(q, job, Budget("medium", 600), []),
+            self._why_role(q, job, Budget("medium", 400), []),
+            self._why_hire(q, job, Budget("medium", 500), []),
+        ):
             if c and c.text not in parts:
                 parts.append(c.text)
                 src += c.sources

@@ -10,12 +10,11 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator
-from pathlib import Path
 from urllib.parse import urlencode
 
 from playwright.async_api import Error as PlaywrightError, Locator, Page
 
-from app.browser.errors import LoginRequired, NavigationFailed
+from app.browser.errors import ManualActionRequired, LoginRequired, NavigationFailed
 from app.browser.forms import FormFiller, collect_errors, summarize_unresolved
 from app.browser.selectors import T
 from app.engine.context import ApplyContext, GateResult, SubmitDecision
@@ -227,6 +226,8 @@ class LinkedInAdapter(PortalAdapter):
         return f"{self.base_url}/jobs/search/?{urlencode(params)}"
 
     async def search(self, query: SearchQuery) -> AsyncIterator[JobPosting]:  # type: ignore[override]
+        from app.portals.discovery import PageProgress
+        progress = PageProgress(query)
         seen: set[str] = set()
         yielded = 0
         for page_no in range(1, max(1, query.max_pages) + 1):
@@ -273,8 +274,9 @@ class LinkedInAdapter(PortalAdapter):
                 yielded += 1
                 yield job
                 if yielded >= query.max_jobs:
+                    query.extra.setdefault("metrics",{}).update(pages=page_no,unique_cards=yielded,termination="job_budget")
                     return
-            if new == 0:
+            if not progress.page(seen):
                 break
 
     def _card_to_job(self, c: dict) -> JobPosting | None:
@@ -608,34 +610,18 @@ class LinkedInAdapter(PortalAdapter):
             return ""
 
     async def _select_resume(self, modal: Locator, ctx: ApplyContext, filler: FormFiller) -> None:
-        """Prefer an already-uploaded resume with the same file name instead of re-uploading."""
+        """A remote filename is not proof of approved bytes; upload the selected local document."""
         if ctx.resume_path is None:
-            return
+            raise ManualActionRequired("Resume readiness failure: approved resume unavailable")
         cards = modal.locator(RESUME_CARDS)
-        try:
-            n = await cards.count()
-        except PlaywrightError:
-            return
-        if not n:
-            return
-        wanted = Path(ctx.resume_path).name.lower()
-        for i in range(n):
-            card = cards.nth(i)
-            try:
-                if not await card.is_visible():
-                    continue
-                text = (await card.inner_text()).lower()
-                if wanted not in text:
-                    continue
-                cls = (await card.get_attribute("class")) or ""
-                if "selected" not in cls and (await card.get_attribute("aria-label") or "").lower() != "selected":
-                    await card.click()
-            except PlaywrightError as exc:
-                log.debug("resume card: %s", exc)
-                continue
-            filler.mark_resume_handled()
-            await ctx.event("resume", f"Selected existing LinkedIn resume {wanted}")
-            return
+        if not await cards.count():
+            return  # the generic filler handles a normal resume-upload step
+        inputs = modal.locator('input[type="file"]')
+        if await inputs.count() != 1:
+            raise ManualActionRequired("Resume readiness failure: cannot verify saved LinkedIn resume; upload control needs review")
+        await filler._attach(inputs.first, ctx.resume_path)
+        filler.mark_resume_handled()
+        await ctx.event("resume", "Uploaded selected approved resume; remote filename reuse disabled")
 
     async def _discard(self, page: Page) -> None:
         dismiss = await self.engine.find(DISMISS, timeout_ms=1000)

@@ -218,7 +218,7 @@ class ATSAdapter(ABC):
             text = await self.ats_confirmation(page)
             if text:
                 return ApplyResult(ApplyOutcome.APPLIED, "Submitted by you", confirmation_text=text, ats=self.name,
-                                   submit_attempted=True)
+                                   submit_attempted=True, verification="confirmed", evidence=["ats_probe: " + text])
             return await self._manual(page, "You submitted manually but no confirmation was detected", ctx,
                                       submitted=True)
         watcher = SubmissionWatcher(page, portal_probe=lambda: self.ats_confirmation(page))

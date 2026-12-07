@@ -145,6 +145,12 @@ class Answerer:
 
     async def answer(self, ctx: QuestionContext) -> Answer:
         try:
+            from app.candidate import CandidateEvidence
+            revision = CandidateEvidence(self.profile).revision()
+            if revision != getattr(self, "_evidence_revision", None):
+                self.knowledge = CandidateKnowledge(self.profile)
+                self.composer = Composer(self.knowledge)
+                self._evidence_revision = revision
             ans = await self._answer(ctx)
         except Exception as exc:  # never let one question crash an application
             log.exception("Answering failed for %r", ctx.question)
@@ -165,7 +171,7 @@ class Answerer:
     async def _answer(self, ctx: QuestionContext) -> Answer:
         nq = normalize_question(ctx.question)
         det = resolve(ctx, self.profile)  # profile rules first: a recognised fact never depends on the local AI's guess
-        intent = await self.intent(ctx, rule_matched=det is not None)
+        intent = classify(ctx.question, field_type=ctx.field_type, options=real_options(ctx.options))
         cat = intent.category
         # Consent is a user choice even when the intent classifier or custom regex says otherwise.
         if consent_commitment(ctx.question):
@@ -236,6 +242,11 @@ class Answerer:
             if cached is not None:
                 return cached
 
+        # A verified fact, scoped saved answer or accepted cached response needs no AI classifier.
+        if cat == Category.UNKNOWN:
+            intent = await self.intent(ctx, rule_matched=det is not None)
+            cat = intent.category
+
         # 4. written answers grounded in your verified information
         if (cat in {Category.TECHNICAL_EXPERIENCE, Category.PROJECT_EXPERIENCE} and intent.narrative
                 and not re.search(r"how many|how long|\byears?\b|\bmonths?\b", ctx.question, re.I)):
@@ -293,6 +304,7 @@ class Answerer:
             return None
         return Answer(composed.text, composed.confidence, "generated",
                       note=composed.note or "written from your verified profile", mode="composed",
+                      needs_review="production scope requires user confirmation" in (composed.note or ""),
                       sources=composed.sources)
 
     async def _generate_with_ai(self, ctx: QuestionContext, cat: Category, budget: Budget,
@@ -346,7 +358,7 @@ class Answerer:
         lines = []
         for skill in intent.skill_focus[:3]:
             yrs, src = self.knowledge.skill_years(skill)
-            if yrs is not None and any(key.startswith("skills.years") for key in src):
+            if yrs is not None:
                 from app.answers.knowledge import fmt_years
 
                 lines.append(f"[derived.skill_years.{skill}] {fmt_years(yrs)} years with {skill} "
@@ -446,7 +458,7 @@ class Answerer:
             ans.note += "; choice labels repeat the question; supported answer retained but control needs inspection"
             ans.needs_review, ans.confidence = True, min(ans.confidence, 0.3)
         elif ans.value is not None and opts and ctx.field_type in {"select", "radio", "checkbox_group"}:
-            picked = choose_option(ans.value, opts, numeric=ans.numeric, yes_no=ans.yes_no,
+            picked = ans.value if ans.value in opts else choose_option(ans.value, opts, numeric=ans.numeric, yes_no=ans.yes_no,
                                    unit_scale=ans.unit_scale)
             if picked is None and ans.value == "" and not ctx.required:
                 picked = ""

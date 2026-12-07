@@ -72,7 +72,7 @@ from app.portals.base import PortalAdapter, SearchQuery
 from app.portals.queries import frontend_queries
 from app.portals.types import ApplyOutcome, ApplyResult, JobPosting
 from app.profile import Profile, blocking_issues, get_profile_store
-from app.resumes import get_resume, select_resume
+from app.engine.workflow import authorization_reason, changed_attempt, classify, hold, last_attempt, prepare, submission_state
 
 log = logging.getLogger(__name__)
 
@@ -325,14 +325,7 @@ class Orchestrator:
                 app = job.application if job is not None else None
                 if job is not None and job.status == JobStatus.MANUAL_ACTION_REQUIRED \
                         and not (app is not None and (app.submit_attempted or app.confirmed)):
-                    if app is not None:
-                        app.manual_action_reason = ""
-                    set_status(s, job, JobStatus.QUEUED, f"Kept in the queue: {reason} - it is applied to after you "
-                                                         f"log in to {portal} again")
-                    add_event(s, job.id, "requeued", f"Back in the queue: {reason} (nothing was sent)", run_id=self.run_id)
-                    self.stats["result_manual_action_required"] -= 1
-                    self.stats["deferred"] += 1
-                    requeued = True
+                    hold(s, job, f"Authentication required: {reason}", run_id=self.run_id)
         if first:
             self.stats["login_required"] += 1
             self._event(None, "login_required",
@@ -370,6 +363,10 @@ class Orchestrator:
                 if job is None or job.status != JobStatus.MANUAL_ACTION_REQUIRED:
                     continue
                 if job.application is not None:
+                    if (job.application.attempts or 0) >= TRANSIENT_ATTEMPTS:
+                        hold(s, job, f"Platform restriction: repeated unregistered clicks ({TRANSIENT_ATTEMPTS} attempts); review required",
+                             run_id=self.run_id)
+                        continue
                     job.application.manual_action_reason = ""
                 set_status(s, job, JobStatus.QUEUED, f"Kept in the queue: {portal} {why} - will be applied on a later run")
                 add_event(s, job.id, "requeued", f"Back in the queue: {portal} {why}", run_id=self.run_id)
@@ -503,11 +500,16 @@ class Orchestrator:
             stuck = s.scalars(select(Job).where(Job.status.in_([JobStatus.APPLYING, JobStatus.AWAITING_APPROVAL]))).all()
             for job in stuck:
                 app = job.application
-                if app is not None and app.submit_attempted and not app.confirmed:
+                if app is not None and app.confirmed:
+                    set_status(s, job, JobStatus.APPLIED, app.confirmation_text or "Previously confirmed application")
+                elif app is not None and app.submit_attempted and not app.confirmed:
                     set_status(s, job, JobStatus.MANUAL_ACTION_REQUIRED,
                                "Interrupted after submitting - confirmation unknown, please verify on the portal")
                     app.manual_action_reason = job.status_reason
                     add_event(s, job.id, "recovered", job.status_reason, level="warning", run_id=self.run_id)
+                elif app is not None and (app.attempts or 0) >= TRANSIENT_ATTEMPTS:
+                    hold(s, job, "Retryable failure: interrupted preparation reached the retry limit; review before restart",
+                         run_id=self.run_id)
                 else:
                     set_status(s, job, JobStatus.QUEUED, "Re-queued after an interrupted run")
                     add_event(s, job.id, "recovered", "Re-queued after an interrupted run", run_id=self.run_id)
@@ -575,6 +577,15 @@ class Orchestrator:
                     set_status(s, job, JobStatus.DUPLICATE, f"Same role already handled via {dup.portal} (job #{dup.id})")
                     self.stats["duplicates"] += 1
                     continue
+                from app.portals.discovery import discovery_duplicate
+                potential = discovery_duplicate(s, job, include_queued=False)[1]
+                why = "Potential duplicate: requisition identity requires review" if potential else ""
+                current_profile = get_profile_store().load()
+                why = why or prepare(job, current_profile).reason
+                why = why or authorization_reason(current_profile, posting.url)
+                if why:
+                    hold(s, job, why, run_id=self.run_id)
+                    continue
             adapter = self._adapter(portal)
             if adapter is None:
                 continue
@@ -622,6 +633,8 @@ class Orchestrator:
 
     # ----------------------------------------------------------- discovery
     async def discover_portal(self, portal: str) -> None:
+        from app.portals.queries import plan_searches,compile_queries
+        from app.portals.discovery import query_history
         adapter = self._adapter(portal)
         if adapter is None:
             self._event(None, "portal_unknown", f"No adapter for portal '{portal}'", level="warning")
@@ -631,89 +644,98 @@ class Orchestrator:
         self.control.live(job_id=None, step=f"Checking {adapter.display_name} login", phase="discovering")
         await adapter.ensure_logged_in(DBHumanGate(self.control))
         search = self.profile.search
-        years = self.profile.professional.total_experience_years if search.use_experience_filter else None
-        searches = 0
-        redundant = 0  # searches in a row that brought no listing new to this run
-        queries = frontend_queries(portal, search.queries)
-        locations = list(dict.fromkeys(search.locations or [""]))
-        # Sample different cities and role variants before deciding the feed is repeating.
-        for rotation in range(len(queries)):
-            for index, location in enumerate(locations):
-                keywords = queries[(rotation + index) % len(queries)]
-                await self.control.checkpoint()
-                if redundant >= REDUNDANT_SEARCHES:
-                    left = len(queries) * len(locations) - searches
-                    self._event(None, "limit", f"{adapter.display_name}: the last {REDUNDANT_SEARCHES} searches listed "
-                                               f"only jobs already seen in this run - its {left} remaining search(es) "
-                                               "are skipped (the portal shows the same listings whatever is asked)")
-                    self.stats["searches_skipped_redundant"] += left
-                    return
-                if self.max_searches is not None and searches >= self.max_searches:
-                    self._event(None, "limit", f"{adapter.display_name}: search limited to {self.max_searches} "
-                                               "quer" + ("y" if self.max_searches == 1 else "ies") + " for this run")
-                    return
-                searches += 1
-                if await self._memory_blocked():  # a long search must not push an exhausted machine further
-                    self._event(None, "limit", f"{adapter.display_name}: search stopped - the Mac is out of memory")
-                    return
-                # A generic query must include junior openings too. An explicitly senior
-                # search can still use the configured portal experience filter.
-                level_years = years if re.search(r"\b(?:senior|staff|principal|lead)\b", keywords, re.I) else None
-                q = SearchQuery(keywords=keywords, location=location, experience_years=level_years,
-                                posted_within_days=self.window.search_days(), max_pages=search.max_pages_per_query,
-                                max_jobs=search.max_jobs_per_query, easy_apply_only=search.linkedin_easy_apply_only)
-                label = f"{adapter.display_name}: '{keywords}'" + (f" in {location}" if location else "")
-                self.control.activity(f"Searching {label}")
-                self.control.live(job_id=None, step=f"Searching {label}", phase="discovering")  # no stale "current job"
-                self._event(None, "search", f"Searching {label}")
-                found = fresh = 0
-                try:
-                    async for posting in adapter.search(q):
-                        found += 1
-                        self.stats["discovered"] += 1
-                        self.portal_stats[portal]["sightings"] += 1
-                        key = (posting.portal, posting.external_id)
-                        if key in self.seen_this_run:
-                            self.stats["repeat_sightings"] += 1
-                            self.stats["seen_before"] += 1
-                            continue
-                        self.seen_this_run.add(key)
-                        self.stats["unique_listings"] += 1
-                        self.portal_stats[portal]["unique"] += 1
-                        fresh += 1
-                        if self.stats["discovered"] % 10 == 0:
-                            await self._resources("discovery", discovered=self.stats["discovered"])
-                        await self.control.checkpoint()
-                        try:
-                            await self.handle_posting(adapter, posting, keywords)
-                        except (StopRequested, LoginRequired):
-                            raise
-                        except Exception as exc:  # isolate each job
-                            if is_network_error(exc):
-                                raise
-                            log.exception("Job %s failed", posting.url)
-                            self.stats["job_errors"] += 1
-                            shot = await self._safe_capture(f"job-{posting.portal}-{posting.external_id}")
-                            self._mark_error(posting, exc, shot)
-                        self._record_listing(posting)
-                except NavigationFailed as exc:
-                    if is_network_error(exc):
+        from app.engine.recency import strictest
+        from app.candidate import CandidateEvidence
+        overall = CandidateEvidence(self.profile).duration("overall")
+        budget = min(search.max_queries_per_portal, self.max_searches if self.max_searches is not None else search.max_queries_per_portal)
+        with session_scope() as s:
+            history = query_history(s, portal)
+        plan = plan_searches(portal, search.queries, search.locations, history=history, budget=budget, seed=self.run_id or 0)
+        combinations = len(compile_queries(portal,search.queries))*len(set(search.locations or ['']))
+        completed = 0
+        termination = "query_budget" if len(plan)<combinations else "plan_complete"
+        for spec, location in plan:
+            await self.control.checkpoint()
+            remaining = search.max_unique_jobs_per_portal - self.portal_stats[portal]["unique"]
+            if remaining <= 0:
+                termination = "unique_budget"
+                self._event(None, "limit", f"{adapter.display_name}: configured unique-listing budget reached")
+                break
+            if await self._memory_blocked():
+                termination = "resource_guard"
+                self._event(None, "limit", f"{adapter.display_name}: search stopped - the Mac is out of memory")
+                break
+            keywords = spec.keywords
+            completed += 1
+            years = overall.minimum if overall and overall.exact and search.use_experience_filter and re.search(r"\b(?:senior|staff|principal|lead)\b", keywords, re.I) else None
+            q = SearchQuery(keywords=keywords, location=location, experience_years=years,
+                            posted_within_days=min((w.search_days() for w in self._windows() if w.search_days() is not None),default=None), max_pages=search.max_pages_per_query,
+                            max_jobs=min(search.max_jobs_per_query, remaining), easy_apply_only=search.linkedin_easy_apply_only,
+                            extra={"track": spec.track, "query_group": spec.group, "repeat_pages_before_stop": search.repeat_pages_before_stop})
+            label = f"{adapter.display_name}: '{keywords}'" + (f" in {location}" if location else "")
+            self.control.activity(f"Searching {label}")
+            self.control.live(job_id=None, step=f"Searching {label}", phase="discovering")
+            self._event(None, "search", f"Searching {label}")
+            found = fresh = relevant_unique = new_relevant_unique = 0
+            new_records_before = self.stats["new_jobs"]
+            try:
+                async for posting in adapter.search(q):
+                    found += 1
+                    self.stats["discovered"] += 1
+                    self.portal_stats[portal]["sightings"] += 1
+                    key = (posting.portal, posting.external_id)
+                    if key in self.seen_this_run:
+                        self.stats["repeat_sightings"] += 1
+                        self.stats["seen_before"] += 1
+                        continue
+                    self.seen_this_run.add(key)
+                    self.stats["unique_listings"] += 1
+                    self.portal_stats[portal]["unique"] += 1
+                    fresh += 1
+                    if self.stats["discovered"] % 10 == 0:
+                        await self._resources("discovery", discovered=self.stats["discovered"])
+                    await self.control.checkpoint()
+                    try:
+                        await self.handle_posting(adapter, posting, keywords)
+                    except (StopRequested, LoginRequired):
                         raise
-                    self._event(None, "search_failed", f"{label}: {exc}", level="error")
-                finally:
-                    # Adapters collapse repeated cards within a query so they never consume the detail budget.
-                    repeats = q.repeat_sightings
-                    self.stats["discovered"] += repeats
-                    self.stats["repeat_sightings"] += repeats
-                    self.stats["seen_before"] += repeats
-                    self.portal_stats[portal]["sightings"] += repeats
-                    found += repeats
-                self._event(None, "search_done", f"{label}: {found} job(s) found, {fresh} not already seen in this run")
-                redundant = redundant + 1 if found and not fresh else 0
-                if not self.search_only and self.mode != AgentMode.DRY_RUN and fresh:
-                    await self.process_queue([portal])
-                    if self.portal_stats[portal]["confirmed"] >= 10 or self._limits_reached() or portal in self.logged_out:
-                        return
+                    except Exception as exc:
+                        if is_network_error(exc):raise
+                        self.stats["job_errors"] += 1
+                        self._mark_error(posting, exc, await self._safe_capture(f"job-{posting.portal}-{posting.external_id}"))
+                    self._record_listing(posting)
+                    with session_scope() as s:
+                        job = s.scalar(select(Job).where(Job.portal==posting.portal,Job.external_id==posting.external_id))
+                        if job and job.status==JobStatus.QUEUED and job.decision==Decision.APPLY and strictest(posted_of(job),self._windows())[0]=='in' and not listing_closed(job):
+                            relevant_unique += 1
+                            new_relevant_unique += int(job.run_id==self.run_id)
+                    if self.portal_stats[portal]["unique"] >= search.max_unique_jobs_per_portal:
+                        break
+            except NavigationFailed as exc:
+                if is_network_error(exc):raise
+                self._event(None,"search_failed",f"{label}: {exc}",level="error")
+            finally:
+                repeats=q.repeat_sightings
+                self.stats["discovered"]+=repeats
+                self.stats["repeat_sightings"]+=repeats
+                self.stats["seen_before"]+=repeats
+                self.portal_stats[portal]["sightings"]+=repeats
+                found+=repeats
+            with session_scope() as s:
+                add_event(s,None,"search_done",f"{label}: {found} job(s) found, {fresh} not already seen in this run",run_id=self.run_id,
+                          data={"portal":portal,"query_group":spec.group,"track":spec.track,"query":keywords,"location":location,
+                                "searches":1,"sightings":found,"unique":fresh,"relevant_unique":relevant_unique,
+                                "new_relevant_unique":new_relevant_unique,"new_records":self.stats["new_jobs"]-new_records_before,
+                                "window":window_to_dict(self.window),"checked_windows":[window_to_dict(w) for w in self._windows()],**q.extra.get("metrics",{})})
+            # A repetitive feed is not proof that another career track or city is exhausted.
+            if not self.search_only and self.mode != AgentMode.DRY_RUN and fresh:
+                await self.process_queue([portal])
+                if self.portal_stats[portal]["confirmed"]>=10 or self._limits_reached() or portal in self.logged_out:return
+        if self.portal_stats[portal]["unique"]>=search.max_unique_jobs_per_portal:
+            termination="unique_budget"
+        with session_scope() as s:
+            add_event(s,None,"search_plan_done",f"{adapter.display_name}: {completed} searches; {termination}; no portal-exhaustion claim",run_id=self.run_id,
+                      data={"portal":portal,"completed":completed,"planned":len(plan),"available_combinations":combinations,"termination":termination})
 
     def _record_listing(self, posting: JobPosting) -> None:
         """Snapshot each unique sighting, including previously evaluated jobs, for this run's denominator."""
@@ -728,7 +750,10 @@ class Orchestrator:
                                   "CMS_ROLE", "PLATFORM_ROLE", "DESIGN_ROLE", "SPECIALTY_ROLE"}
             domain = "unknown"
             category = analysis.get("title_category") or classify_title(job.title or "")
-            if off_domain or category in {"devops", "mobile", "data", "qa", "backend"}:
+            supported = bool(set(analysis.get("requirements",{}).get("tracks",[])) & {"frontend","fullstack","fullstack_ai"})
+            if job.decision == Decision.APPLY:
+                domain = "relevant"
+            elif off_domain or (not supported and category in {"devops", "mobile", "data", "qa", "backend"}):
                 domain = "irrelevant"
             elif any(f.startswith("Responsibilities include") for f in details.get("flags", [])):
                 domain = "unknown"
@@ -736,9 +761,10 @@ class Orchestrator:
                     (analysis.get("frontend_ratio") or 0) >= self.profile.job_preferences.min_frontend_ratio):
                 domain = "relevant"
             posted = posted_of(job)
-            age, age_reason = verdict(posted, self.window)
+            from app.engine.recency import strictest
+            age, age_reason, checked_window = strictest(posted, self._windows())
             add_event(s, job.id, "listing_seen", job.status_reason or job.status, run_id=self.run_id,
-                      data={"age": age, "age_reason": age_reason, "window": self.window.label(),
+                      data={"age": age, "age_reason": age_reason, "window": checked_window.label(),
                             "domain": domain, "status": job.status})
 
 
@@ -756,8 +782,16 @@ class Orchestrator:
     async def handle_posting(self, adapter: PortalAdapter, posting: JobPosting, query: str = "") -> None:
         """Record, de-duplicate, read and evaluate one listing. Relevant jobs are queued for the apply phase."""
         assert self.profile is not None
+        from app.portals.discovery import cached_details, discovery_duplicate
+        from app.engine.recency import strictest
+        potential_duplicate = None
         with session_scope() as s:
+            stored = s.scalar(select(Job).where(Job.portal==posting.portal,Job.external_id==posting.external_id))
+            if stored is not None and not posting.details_loaded and cached_details(stored,posting,self.profile.search.detail_cache_hours):
+                posting.extra["cached_details"] = True
             job, created = upsert_job(s, posting, run_id=self.run_id, query=query)
+            if posting.extra.get("requisition_id"):
+                job.match_details = {**(job.match_details or {}),"discovery_identity":{**(job.match_details or {}).get("discovery_identity",{}),"requisition_id":posting.extra["requisition_id"]}}
             job_id = job.id
             if created:
                 self.stats["new_jobs"] += 1
@@ -777,15 +811,16 @@ class Orchestrator:
                 set_status(s, job, JobStatus.ALREADY_APPLIED, f"{adapter.display_name} shows this job as applied")
                 self.stats["already_applied"] += 1
                 return
-            dup = find_duplicate(s, job)
+            dup, potential = discovery_duplicate(s, job)
+            potential_duplicate = potential.id if potential is not None else None
             if dup is not None:
                 set_status(s, job, JobStatus.DUPLICATE, f"Same role already handled via {dup.portal} (job #{dup.id})")
                 add_event(s, job.id, "duplicate", job.status_reason, run_id=self.run_id)
                 self.stats["duplicates"] += 1
                 return
-            state, why = verdict(posted_of(job), self.window)
+            state, why, checked_window = strictest(posted_of(job), self._windows())
             if state == "out" and (posting.posted_at or posting.posted_text) and not posting.details_loaded:
-                job.match_details = {**(job.match_details or {}), "recency_skip": window_to_dict(self.window),
+                job.match_details = {**(job.match_details or {}), "recency_skip": window_to_dict(checked_window),
                                      "unread_card": True}
                 set_status(s, job, JobStatus.SKIPPED, why)
                 add_event(s, job.id, "recency", why, run_id=self.run_id, data={"stage": "search"})
@@ -801,6 +836,8 @@ class Orchestrator:
                 add_event(s, job.id, "evaluated", f"SKIP (title): {why}", run_id=self.run_id)
                 self.stats["skipped"] += 1
                 return
+        if posting.extra.get("cached_details"):
+            self.stats["details_cache_hits"] += 1
         self.control.activity(f"Reading: {posting.title} @ {posting.company}")
         self.control.live(job_id=job_id, step=f"Reading the job description: {posting.title} @ {posting.company}",
                           url=posting.url, phase="discovering")
@@ -809,6 +846,13 @@ class Orchestrator:
             posting = await adapter.fetch_details(posting)
         with session_scope() as s:
             job, _ = upsert_job(s, posting, run_id=self.run_id, query=query)
+            dup, potential = discovery_duplicate(s, job)
+            potential_duplicate = potential.id if potential is not None else None
+            if dup is not None:
+                set_status(s, job, JobStatus.DUPLICATE, f"Same requisition already handled as job #{dup.id}")
+                add_event(s,job.id,"duplicate",job.status_reason,run_id=self.run_id)
+                self.stats["duplicates"] += 1
+                return
             if posting.already_applied:
                 if _unfinished_elsewhere(job):
                     self.stats["seen_before"] += 1
@@ -824,29 +868,33 @@ class Orchestrator:
                 self.stats["expired"] += 1
                 return
             closed = listing_closed(job)
-            age_state, age_said = ("out", "") if closed else verdict(posted_of(job), self.window)
+            age_state, age_said, checked_window = ("out", "", self.window) if closed else strictest(posted_of(job), self._windows())
             if closed:
                 set_status(s, job, JobStatus.EXPIRED, f"Closed: {closed}")
                 add_event(s, job.id, "expired", job.status_reason, run_id=self.run_id)
                 self.stats["expired"] += 1
                 return
             if age_state == "out":  # too old for your window: not even evaluated (no page time, no model)
-                job.match_details = {**(job.match_details or {}), "recency_skip": window_to_dict(self.window)}
+                job.match_details = {**(job.match_details or {}), "recency_skip": window_to_dict(checked_window)}
                 set_status(s, job, JobStatus.SKIPPED, age_said[0].upper() + age_said[1:])
                 add_event(s, job.id, "recency", job.status_reason, run_id=self.run_id)
                 self.stats["too_old"] += 1
                 return
         self.control.live(step=f"Evaluating fit: {posting.title} @ {posting.company}")
         matcher = JobMatcher(self.profile, self.assistant)
-        result = await matcher.evaluate(posting.to_job_input())
+        result = await matcher.evaluate(posting.to_job_input(),use_ai=self.profile.search.use_ai_for_discovery)
         decision = Decision(result.decision)
         why = decision_reason(result, self.profile.matching.apply_threshold)
         if age_state == "unknown" and decision == Decision.APPLY:
             decision, why = Decision.MANUAL_REVIEW, f"Relevant (score {result.score}) - but {age_said}"
+        if potential_duplicate and decision == Decision.APPLY:
+            decision, why = Decision.MANUAL_REVIEW, f"Potential cross-portal duplicate of job #{potential_duplicate}; requisition identity requires confirmation"
         with session_scope() as s:
             job = s.get(Job, job_id)
             assert job is not None
-            save_match(s, job, result.to_dict())
+            detail = result.to_dict()
+            detail["discovery_identity"] = {"potential_duplicate_job_id":potential_duplicate,"cached_details":bool(posting.extra.get("cached_details")),"requisition_id":posting.extra.get("requisition_id"),"complete_description":bool(posting.details_loaded)}
+            save_match(s, job, detail)
             add_event(s, job.id, "evaluated", f"{decision.value} (score {result.score}): {why}"[:1000],
                       run_id=self.run_id, data={"score": result.score, "decision": decision.value,
                                                 "age": age_state, "match_decision": result.decision,
@@ -881,6 +929,9 @@ class Orchestrator:
                           url=final_url or posting.url, phase="applying")
         text, evidence = "", []
         try:
+            why = authorization_reason(get_profile_store().load(), final_url if external else posting.url)
+            if why:
+                raise ManualActionRequired(why)
             if not external:
                 await self.engine.fresh_page()
                 details = await adapter.fetch_details(posting)
@@ -888,6 +939,9 @@ class Orchestrator:
                     text = f"{adapter.display_name} now shows this job as applied"
                     evidence.append(f"portal_status: {text}")
             if not text and final_url and final_url.startswith("http"):  # (a separate tab, closed by verify_page)
+                why = authorization_reason(get_profile_store().load(), final_url)
+                if why:
+                    raise ManualActionRequired(why)
                 text, evidence = await verify_page(self.engine, final_url)
         except Exception as exc:  # noqa: BLE001 - verification never breaks the run
             log.warning("verification of job %s failed: %s", job_id, exc)
@@ -919,7 +973,8 @@ class Orchestrator:
                            submit_attempted=True)
 
     async def apply_job(self, job_id: int, adapter: PortalAdapter, posting: JobPosting) -> ApplyResult:
-        profile = get_profile_store().load()
+        profile_store = get_profile_store()
+        profile = profile_store.load()
         self.profile = profile
         snap = self.control.snapshot(fresh=True)  # a mode change from the dashboard applies to the next job
         if snap.mode in {m.value for m in AgentMode}:
@@ -928,16 +983,22 @@ class Orchestrator:
         with session_scope() as s:
             job = s.get(Job, job_id)
             assert job is not None
-            details = job.match_details or {}
-            category = details.get("resume_category") or details.get("category", "frontend")
-            resume = get_resume(profile, job.resume_id) or select_resume(profile, category, job.skills or [])
-            if resume is not None and not resume.absolute_path.is_file():
-                resume = select_resume(profile, category, job.skills or [])
             previous = job.application
             if previous is not None and previous.confirmed:
                 self.stats["apply_attempts"] -= 1
                 set_status(s, job, JobStatus.APPLIED, previous.confirmation_text or "Application history shows it as applied")
                 return ApplyResult(ApplyOutcome.ALREADY_APPLIED, job.status_reason)
+            if getattr(profile_store, "last_error", ""):
+                why = "Form interpretation failure: current profile configuration is invalid; preparation paused"
+                hold(s, job, why, run_id=self.run_id)
+                self.stats["apply_attempts"] -= 1
+                return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, why)
+            if previous is not None and previous.submit_attempted and not previous.verify_requested:
+                why = "Uncertain submission: verify the previous attempt before any new preparation"
+                hold(s, job, why, run_id=self.run_id)
+                self.stats["apply_attempts"] -= 1
+                return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, why, submit_attempted=True,
+                                   verification="uncertain")
             if previous is not None and previous.verify_requested:
                 verify_only = True
             else:
@@ -954,9 +1015,32 @@ class Orchestrator:
             if verify_only:
                 app_id = previous.id
             else:
+                from app.portals.discovery import discovery_duplicate
+                duplicate, potential = discovery_duplicate(s, job, include_queued=False)
+                prepared = prepare(job, profile)
+                why = ("Same confirmed requisition already handled" if duplicate else
+                       "Potential duplicate: requisition identity requires review" if potential else "")
+                why = why or ("Eligibility review: job is not queued" if job.status != JobStatus.QUEUED else "")
+                why = why or prepared.reason
+                why = why or authorization_reason(profile, resume_url or posting.url)
+                if not why and self._recency_gate(s, job):
+                    why = job.status_reason
+                if not why and resume_url and changed_attempt(last_attempt(s, job_id), prepared.metadata):
+                    why = "Resume readiness failure: interrupted workflow evidence or resume changed; restart requires review"
+                if why:
+                    self.stats["apply_attempts"] -= 1
+                    if job.status not in {JobStatus.SKIPPED, JobStatus.EXPIRED, JobStatus.REVIEW_PENDING}:
+                        hold(s, job, why, run_id=self.run_id)
+                    return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, why)
+                resume = prepared.resume
+                job.resume_id = resume.id
                 app = start_application(s, job, self.mode, resume_id=resume.id if resume else None,
                                         resume_path=str(resume.absolute_path) if resume else None)
                 app_id = app.id
+                app.last_step = "prepared"
+                add_event(s, job.id, "application_prepared", "Application preparation validated",
+                          application_id=app_id, run_id=self.run_id,
+                          data={**prepared.metadata, "attempt": app.attempts, "state": "APPLICATION_PREPARED"})
         if verify_only:
             return await self.verify_submission(job_id, app_id, adapter, posting)
         with session_scope() as s:
@@ -972,6 +1056,11 @@ class Orchestrator:
 
         async def log_event(type_: str, message: str, level: str = "info", data: dict | None = None) -> None:
             self._event(job_id, type_, message, level=level, application_id=app_id, **(data or {}))
+            if type_ == "awaiting_authorization":
+                with session_scope() as s:
+                    j = s.get(Job, job_id)
+                    if j is not None:
+                        set_status(s, j, JobStatus.AWAITING_APPROVAL, message)
 
         from app.answers.cache import VerifiedAnswerCache
 
@@ -996,16 +1085,46 @@ class Orchestrator:
             with session_scope() as s:
                 a = s.get(Application, app_id)
                 job = s.get(Job, job_id)
-                if job is None or a is None or a.confirmed or job.status not in {
+                if job is None or a is None or a.confirmed or a.submit_attempted or job.status not in {
                     JobStatus.APPLYING, JobStatus.AWAITING_APPROVAL
                 }:
                     raise ManualActionRequired("Application history changed before submission. Review this listing.")
                 duplicate = find_duplicate(s, job)
                 if duplicate is not None:
                     raise ManualActionRequired(f"Same role already handled via {duplicate.portal} (job #{duplicate.id})")
+                from app.portals.discovery import discovery_duplicate
+                if discovery_duplicate(s, job, include_queued=False)[1] is not None:
+                    raise ManualActionRequired("Potential duplicate: requisition identity requires review")
+                current = prepare(job, get_profile_store().load())
+                if current.reason or changed_attempt(prepared.metadata, current.metadata):
+                    raise ManualActionRequired(current.reason or "Resume readiness failure: evidence changed during preparation")
                 a.submit_attempted = True
                 a.last_step = "submit_clicked"
-                add_event(s, job_id, "submit", "Submitting application", application_id=app_id, run_id=self.run_id)
+                add_event(s, job_id, "submit", "Submission attempted; confirmation pending", application_id=app_id,
+                          run_id=self.run_id, data={"state": "SUBMISSION_ATTEMPTED", **prepared.metadata})
+
+        async def submission_check(page) -> str:
+            store = get_profile_store()
+            current_profile = store.load()
+            if getattr(store, "last_error", ""):
+                return "Form interpretation failure: current profile configuration is invalid"
+            why = authorization_reason(current_profile, page.url if page else "", submitting=True)
+            if why:
+                return why
+            with session_scope() as s:
+                current_job = s.get(Job, job_id)
+                if current_job is None:
+                    return "Eligibility review: job record unavailable"
+                current = prepare(current_job, current_profile)
+                if current.reason or changed_attempt(prepared.metadata, current.metadata):
+                    return current.reason or "Resume readiness failure: evidence changed during preparation"
+                from app.engine.needs_you import pending_questions
+                if pending_questions(current_job):
+                    return "Form interpretation failure: required screening answers remain unresolved"
+                if current_job.application and any(q.required and q.verified is False and
+                        q.created_at >= current_job.application.started_at for q in current_job.application.answers):
+                    return "Form interpretation failure: required answer was not accepted by the form"
+            return await self._final_recency_check(job_id)(page)
 
         async def on_step(description: str, url: str) -> None:
             self.control.live(step=description, url=url or None)
@@ -1030,11 +1149,13 @@ class Orchestrator:
             gate=DBHumanGate(self.control, job_id, app_id), log_event=log_event, record_answer=on_answer,
             on_submit_attempt=on_submit, submit_blockers=blockers, on_step=on_step, remember=remember,
             recency_check=self._final_recency_check(job_id),
+            submission_check=submission_check,
         )
-        await self.engine.fresh_page()  # application-scoped tab: closed (with its renderer) at the next boundary
-        main_page = self.engine.page
+        main_page = None
         external_page = None
         try:
+            await self.engine.fresh_page()  # application-scoped tab, only after preparation checks pass
+            main_page = self.engine.page
             if resume_url:
                 result = ApplyResult(ApplyOutcome.EXTERNAL, "Continue the parked application",
                                      external_url=resume_url)
@@ -1060,11 +1181,17 @@ class Orchestrator:
                             application_id=app_id)
                 external_page = result.external_page
                 if external_page is None and result.external_url:
+                    why = authorization_reason(get_profile_store().load(), result.external_url)
+                    if why:
+                        raise ManualActionRequired(why)
                     external_page = await self.engine.new_page()
                     await self.engine.goto(result.external_url, page=external_page)
                 if external_page is None:
                     result = ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, "External application link missing")
                 else:
+                    why = authorization_reason(get_profile_store().load(), external_page.url)
+                    if why:
+                        raise ManualActionRequired(why)
                     self.control.live(url=external_page.url)
                     result = await apply_external(self.engine, external_page, ctx)
         except StopRequested:
@@ -1087,7 +1214,7 @@ class Orchestrator:
                     except Exception:
                         pass
             try:
-                if not main_page.is_closed():
+                if main_page is not None and not main_page.is_closed():
                     self.engine.use_page(main_page)
                 elif self.engine.alive:  # the site closed our tab: the run continues with exactly one live tab
                     await self.engine.ensure_alive()
@@ -1098,6 +1225,8 @@ class Orchestrator:
         if (result.outcome == ApplyOutcome.MANUAL_ACTION_REQUIRED and result.verification == "uncertain"
                 and result.submit_attempted and external_page is None and not resume_url):
             result = await self._portal_recheck(job_id, app_id, adapter, posting, result)
+        if ctx.submission_blocked and not result.submit_attempted:
+            result.message = ctx.submission_blocked
         self._finalize(job_id, app_id, result)
         if ctx.recency_blocked and not result.submit_attempted:
             with session_scope() as s:  # stopped before the click for its age: a skip with its reason, not "needs you"
@@ -1112,7 +1241,7 @@ class Orchestrator:
 
     def _final_recency_check(self, job_id: int):
         """The check inside the central submit decision: the page's own dates when it shows them, else the recorded
-        ones. Posted outside the window, or closed -> never sent; unknown -> never sent in Auto Apply."""
+        ones. Posted outside the window, closed or unverified posting age -> never sent."""
         from app.engine.recency import final_check, snapshot
 
         with session_scope() as s:
@@ -1122,7 +1251,7 @@ class Orchestrator:
         async def check(page) -> str:
             if record is None:
                 return ""
-            return await final_check(record, self._windows(), page, unknown_blocks=self.mode == AgentMode.AUTO,
+            return await final_check(record, self._windows(), page, unknown_blocks=True,
                                      on_pass=lambda said: self._event(job_id, "recency_check",
                                                                       f"Last check before submitting: {said}"),
                                      on_page_dates=keep_page_dates)
@@ -1281,6 +1410,11 @@ class Orchestrator:
                 return
             if app.submit_attempted and not app.confirmed:
                 set_status(s, job, JobStatus.MANUAL_ACTION_REQUIRED, "Stopped right after submitting - please verify")
+            elif app.confirmed:
+                set_status(s, job, JobStatus.APPLIED, app.confirmation_text or "Previously confirmed application")
+            elif (app.attempts or 0) >= TRANSIENT_ATTEMPTS:
+                hold(s, job, "Retryable failure: interrupted preparation reached the retry limit; review before restart",
+                     run_id=self.run_id)
             else:
                 set_status(s, job, JobStatus.QUEUED, "Stopped before submitting - will resume next run")
             app.finished_at = utcnow()
@@ -1302,14 +1436,18 @@ class Orchestrator:
             status = JobStatus.QUEUED
             result.message = (f"Kept in the queue: the portal is not accepting more applications right now "
                               f"({result.portal_limit[:200]}) - will be applied on a later run")
-        if status == JobStatus.APPLIED and (not result.confirmation_text or result.verification in {"uncertain", "failed"}):
+        if status == JobStatus.APPLIED and (not result.confirmation_text or result.verification != "confirmed" or not result.evidence):
             status = JobStatus.MANUAL_ACTION_REQUIRED  # never claim success without genuine evidence
             result.message = "Submitted - confirmation not verified (no confirmation captured)"
             result.verification = "uncertain"
+            result.submit_attempted = True  # the adapter claimed submission; absence of a marker is not proof nothing happened
         with session_scope() as s:
             job = s.get(Job, job_id)
             app = s.get(Application, app_id)
             assert job is not None and app is not None
+            if result.portal_limit and not app.submit_attempted and not result.submit_attempted and (app.attempts or 0) >= TRANSIENT_ATTEMPTS:
+                status = JobStatus.MANUAL_ACTION_REQUIRED
+                result.message = "Platform restriction: preparation retry limit reached; review before another attempt"
             if app.confirmed and status != JobStatus.APPLIED:
                 return  # a manual confirmation recorded while the form was open takes precedence
             if ((app.submit_attempted or result.submit_attempted) and not result.nothing_sent
@@ -1351,7 +1489,10 @@ class Orchestrator:
             add_event(s, job.id, f"result_{status.value.lower()}", reason or status.value, level=level,
                       application_id=app_id, run_id=self.run_id, screenshot=result.screenshot,
                       data={"confirmation": result.confirmation_text, "ats": result.ats,
-                            "unresolved": result.unresolved, "url": result.external_url})
+                            "unresolved": result.unresolved, "url": result.external_url,
+                            "workflow_state": submission_state(app),
+                            "hold_category": classify(reason)
+                                if status == JobStatus.MANUAL_ACTION_REQUIRED else ""})
         self.stats[f"result_{status.value.lower()}"] += 1
         self.control.live(step=f"{status.value.replace('_', ' ').title()}: {result.message[:200]}")
         log.info("Job %s -> %s (%s)", job_id, status.value, result.message)

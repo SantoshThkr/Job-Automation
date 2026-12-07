@@ -42,7 +42,7 @@ _JUST_NOW = re.compile(r"\b(?:just\s+now|moments?\s+ago|today|this\s+(?:morning|
 _YESTERDAY = re.compile(r"\byesterday\b", re.I)
 _MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
                                             "dec"])}
-_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?)?\b")
+_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}:?\d{2})?)?\b")
 _DAY_MONTH_YEAR = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?[\s\-/.]+([A-Za-z]{3,9})[\s\-/.,]+(\d{4})\b")
 _MONTH_DAY_YEAR = re.compile(r"\b([A-Za-z]{3,9})[\s\-/.]+(\d{1,2})(?:st|nd|rd|th)?,?[\s\-/.]+(\d{4})\b")
 _NUMERIC = re.compile(r"\b(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})\b")
@@ -100,12 +100,12 @@ def parse_date(text: str, *, now: datetime | None = None) -> Posted | None:
     now = now or utcnow()
     found: Posted | None = None
     if m := _ISO.search(text):
-        y, mo, d, hh, mm, ss, zone = m.groups()
+        y, mo, d, hh, mm, ss, fraction, zone = m.groups()
         try:
             if hh is None:
                 found = Posted(_local_noon_utc(date(int(y), int(mo), int(d))), date_only=True, source="page")
             else:
-                moment = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0))
+                moment = datetime(int(y), int(mo), int(d), int(hh), int(mm), int(ss or 0),int((fraction or '').ljust(6,'0')[:6]))
                 if zone:
                     sign = 1 if zone[0] == "+" else -1
                     digits = zone.replace(":", "")

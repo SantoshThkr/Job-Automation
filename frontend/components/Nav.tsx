@@ -14,8 +14,8 @@ const LINKS = [
 
 export function Nav() {
   const path = usePathname();
-  const { data: stats } = usePoll(api.stats, 5000);
   const { data: agent } = usePoll(api.agent, 3000);
+  const { data: stats } = usePoll(api.stats, agent?.alive === false ? 30000 : 4000);
   const needsYou = (stats?.manual_action_required ?? 0) + (agent?.gate_kind ? 1 : 0);
   return (
     <nav className="nav">

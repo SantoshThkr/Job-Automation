@@ -142,9 +142,19 @@ def job_action(job_id: JobId, body: JobAction, db: Session = Depends(get_db)) ->
     elif action == "retry":
         if job.status in {JobStatus.APPLIED, JobStatus.ALREADY_APPLIED} or (app and app.confirmed):
             raise HTTPException(409, "Already applied")
-        if app is not None and app.submit_attempted and not app.confirmed and not body.force:
+        if app is not None and app.submit_attempted and not app.confirmed:
             raise HTTPException(409, "A submit was already attempted for this job - check the portal first, "
-                                     "then retry with force=true")
+                                     "then use verification; force cannot authorize another submission")
+        if app is not None and app.resume_url:
+            from app.engine.workflow import changed_attempt, last_attempt, prepare
+            from app.profile import get_profile_store
+            current = prepare(job, get_profile_store().load())
+            if current.metadata and changed_attempt(last_attempt(db, job.id), current.metadata):
+                add_event(db, job.id, "checkpoint_invalidated", "You requested fresh preparation after evidence changed",
+                          application_id=app.id, data={"previous_resume_url": app.resume_url,
+                                                       "previous_final_url": app.final_url})
+                app.resume_url = ""
+                app.final_url = ""
         set_status(db, job, JobStatus.QUEUED, "Queued for retry")
         add_event(db, job.id, "user_retry", "You queued this job for another attempt")
     elif action == "mark_applied":

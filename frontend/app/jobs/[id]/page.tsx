@@ -21,8 +21,8 @@ const BREAKDOWN_LABEL: Record<string, string> = {
 
 export default function JobDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const job = usePoll(() => api.job(id), 4000, [id]);
-  const agent = usePoll(api.agent, 2500);
+  const job = usePoll((signal) => api.job(id, signal), 4000, [id]);
+  const agent = usePoll(api.agent, 3000);
   const { busy, error, run } = useAction();
   const [useAi, setUseAi] = useState(false);
   const j = job.data;
@@ -33,15 +33,12 @@ export default function JobDetailPage() {
   const app = j.application;
   const act = (action: string, extra: Record<string, unknown> = {}) => async () => {
     if (action === "mark_applied" && !window.confirm("Mark this job as applied (you applied yourself)?")) return;
-    let res = await run(() => api.jobAction(j.id, action, extra));
-    if (!res && action === "retry" && app?.submit_attempted && !app.confirmed &&
-        window.confirm("A submit was already attempted for this job. Check the portal first - retry anyway?")) {
-      res = await run(() => api.jobAction(j.id, action, { force: true }));
-    }
+    if (action === "retry" && app?.submit_attempted) return;
+    await run(() => api.jobAction(j.id, action, extra));
     job.refresh();
   };
   const canApprove = ["REVIEW_PENDING", "SKIPPED", "NEW", "DRY_RUN"].includes(j.status);
-  const canRetry = ["FAILED", "MANUAL_ACTION_REQUIRED", "DRY_RUN"].includes(j.status);
+  const canRetry = ["FAILED", "MANUAL_ACTION_REQUIRED", "DRY_RUN"].includes(j.status) && !app?.submit_attempted;
   const analyzing = agent.data?.alive && agent.data.current_job?.id === j.id && agent.data.current_step.startsWith("Evaluating fit:");
   const final = ["APPLIED", "ALREADY_APPLIED"].includes(j.status);
 
@@ -106,6 +103,7 @@ export default function JobDetailPage() {
                 <dt>Resume used</dt><dd>{app.resume_id ?? "—"}{app.resume_path && <div className="muted small">{app.resume_path}</div>}</dd>
                 <dt>Applied via</dt><dd>{app.apply_target === "external" ? `Company site (${(app.ats_platform ?? "unknown").replace(/^site:/, "")})` : PORTAL_LABEL[j.portal]}</dd>
                 <dt>Attempts</dt><dd>{app.attempts}{app.steps ? ` · ${app.steps} browser step(s) last time` : ""}</dd>
+                {app.workflow_state && <><dt>Workflow</dt><dd>{app.workflow_state.replaceAll("_", " ").toLowerCase()}</dd></>}
                 <dt>Submitted</dt><dd>{app.submit_attempted ? (app.confirmed ? "Yes - confirmed" : "Submit clicked - not confirmed") : "No"}</dd>
                 {app.applied_at && <><dt>Applied at</dt><dd>{fmtDate(app.applied_at)}</dd></>}
                 {app.confirmation_text && <><dt>Confirmation</dt><dd>{app.confirmation_text}</dd></>}

@@ -35,7 +35,7 @@ class JobMatcher:
     def evaluate_rules_only(self, job: JobInput) -> MatchResult:
         result = evaluate_rules(self.profile, job, analyze_job(job))
         result.profile_rev = preferences_rev(self.profile)
-        self._attach_resume(result)
+        self._attach_resume(result, job)
         return result
 
     async def evaluate(self, job: JobInput, use_ai: bool | None = None) -> MatchResult:
@@ -53,7 +53,7 @@ class JobMatcher:
         if result.ai is None:
             result.ai = {"used": False, "reason": "rules were decisive"}
         result.profile_rev = preferences_rev(self.profile)
-        self._attach_resume(result)
+        self._attach_resume(result, job)
         return result
 
     async def _apply_ai(self, job: JobInput, result: MatchResult) -> None:
@@ -102,8 +102,9 @@ class JobMatcher:
             # "Full Stack Engineer", backend-heavy at 22%) - and they were applied to or parked on questions about
             # distributed systems and full-stack years.
             readable = all(f.startswith(AI_MAY_RESOLVE) for f in result.flags)
-            frontend_enough = rules_ratio is not None and rules_ratio >= self.profile.job_preferences.min_frontend_ratio
-            if decisive and u.recommendation == "APPLY" and u.is_frontend_role and readable and frontend_enough \
+            supported_track = bool({"fullstack", "fullstack_ai"} & set(result.analysis.get("requirements", {}).get("tracks", [])))
+            frontend_enough = supported_track or (rules_ratio is not None and rules_ratio >= self.profile.job_preferences.min_frontend_ratio)
+            if decisive and u.recommendation == "APPLY" and (u.is_frontend_role or supported_track) and readable and frontend_enough \
                     and result.score >= m.apply_threshold - 5:
                 result.decision = Decision.APPLY.value
             elif decisive and u.recommendation == "APPLY" and not (readable and frontend_enough):
@@ -117,10 +118,21 @@ class JobMatcher:
         result.reasons.append(f"AI: {u.summary} (relevance {u.relevance_score}, "
                               f"frontend {u.frontend_percentage}%, confidence {u.confidence:.2f})")
 
-    def _attach_resume(self, result: MatchResult) -> None:
+    def _attach_resume(self, result: MatchResult, job: JobInput) -> None:
         result.resume_comparison = rank_resumes(self.profile, result.resume_category or result.category,
-                                                list(result.analysis["skills"]), result.analysis["required_skills"])
-        ai = result.ai or {}
-        if ai.get("used") and ai.get("confidence", 0) >= AI_DECISIVE_CONFIDENCE:
-            result.resume_comparison.sort(key=lambda r: (r["score"], r["id"] == ai.get("recommended_resume")), reverse=True)
-        result.resume_id = result.resume_comparison[0]["id"] if result.resume_comparison else None
+                                                list(result.analysis["skills"]), result.analysis["required_skills"], job=job, analysis=result.analysis)
+        best = result.resume_comparison[0] if result.resume_comparison else None
+        ready = next((r for r in result.resume_comparison if r.get("adequate") and not r.get("conflicts")), None)
+        eligible = result.decision == Decision.APPLY.value
+        result.resume_id = ready["id"] if eligible and ready else None
+        result.resume_adequacy = {"candidate_eligibility": result.decision,
+            "target_category": best.get("target_category") if best else None,
+            "adequate": bool(best and best.get("adequate")),
+            "coverage_gaps": best.get("coverage_gaps", []) if best else ["No readable resume content"],
+            "conflicts": best.get("conflicts", []) if best else [],
+            "diagnostic_resume_id": best["id"] if best else None,
+            "document_status": "ADEQUATE" if ready else "NO_ADEQUATE_RESUME",
+            "readiness_status": "NOT_APPLICABLE" if result.decision == Decision.SKIP.value else
+                "ELIGIBILITY_REVIEW" if not eligible else "READY" if ready else "NO_ADEQUATE_RESUME",
+            "application_ready": bool(eligible and ready),
+            "submission_authorized": False}

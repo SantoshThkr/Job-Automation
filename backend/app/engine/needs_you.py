@@ -132,10 +132,14 @@ def pending_questions(job: Job) -> list[QuestionAnswer]:
         return []
     seen: set[str] = set()
     out: list[QuestionAnswer] = []
-    for qa in sorted(app.answers, key=lambda q: q.id):
-        if not (qa.needs_review and qa.required) or qa.normalized_question in seen:
+    for qa in sorted(app.answers, key=lambda q: q.id, reverse=True):
+        if app.started_at and qa.created_at < app.started_at:
+            continue
+        if qa.normalized_question in seen:
             continue
         seen.add(qa.normalized_question)
+        if not (qa.required and (qa.needs_review or not qa.answer or qa.verified is False)):
+            continue
         out.append(qa)
     return out
 
@@ -173,11 +177,15 @@ def needs_you_items(db: Session, *, include_parked: bool = False) -> list[dict[s
         live = bool(state.gate_kind) and state.pending_job_id == job.id
         plan, plan_note = resume_plan(job, live)
         questions = []
+        from app.engine.workflow import classify
         for qa in pending_questions(job):
             saved = saved_answer(db, qa.question, company=job.company, portal=job.portal, title=job.title)
             check = _profile_check(answerer, qa, job)
             cat = check.get("category") or qa.category or ""
             questions.append({
+                "hold_category": classify((qa.note or "") + " " + qa.question),
+                "reusable_key": canonical_key(qa.question) or normalize_question(qa.question),
+                "reuse_scope": "job" if is_decision(qa.question, cat, check["missing"]) else "candidate_fact",
                 "decision": is_decision(qa.question, cat, check["missing"]),
                 "id": qa.id, "question": qa.question, "field_type": qa.field_type,
                 "options": choice_labels(qa.options),
@@ -193,6 +201,7 @@ def needs_you_items(db: Session, *, include_parked: bool = False) -> list[dict[s
         if kind == "questions" and still_open and all(q["decision"] for q in still_open):
             kind, meaning = "decision", DECISION_MEANING  # shown as "Needs decision": nothing is missing but your call
         items.append({
+            "hold_category": "uncertain_submission" if app and app.submit_attempted and not app.confirmed and app.verification_state != "failed" else classify(reason),
             "job_id": job.id, "company": job.company, "title": job.title, "portal": job.portal, "url": job.url,
             "ats": (app.ats_platform if app is not None else "") or "", "status": job.status,
             "step": (app.last_step if app is not None else "") or "", "problem": reason, "stop_kind": kind,

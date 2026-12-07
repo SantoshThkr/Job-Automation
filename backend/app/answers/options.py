@@ -60,6 +60,9 @@ def parse_option_range(option: str, unit_scale: float = 1.0) -> tuple[float, flo
     m = re.search(r"(\d+(?:\.\d+)?)\s*\+", o)
     if m:
         return float(m.group(1)) * unit_scale, math.inf
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?|months?|lpa)?\s*(?:and|or)\s*(?:above|more|over)\b",o)
+    if m:
+        return float(m.group(1))*unit_scale, math.inf
     m = re.search(r"(?:less\s+than|under|below|up\s*to|upto|within|<)\s*(\d+(?:\.\d+)?)", o)
     if m:
         return 0.0, float(m.group(1)) * unit_scale

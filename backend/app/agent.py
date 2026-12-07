@@ -166,18 +166,22 @@ async def run_agent(mode: str | None = None, portals: list[str] | None = None, r
         exit_code = 1
     finally:
         beat.cancel()
-        with contextlib.suppress(Exception):
-            await engine.stop()
-        with session_scope() as s:
-            st = AgentState.get(s)
-            st.actual_state = ActualState.STOPPED if st.actual_state != ActualState.ERROR else ActualState.ERROR
-            st.desired_state = DesiredState.STOPPED
-            st.current_activity = ""
-            st.gate_kind = None
-            st.pending_job_id = None
-            st.pid = None
-        lock.release()
-        log.info("Agent stopped")
+        try:
+            with contextlib.suppress(Exception):
+                await engine.stop()
+        finally:  # cancellation is a BaseException: it must not skip state/lock cleanup
+            try:
+                with session_scope() as s:
+                    st = AgentState.get(s)
+                    st.actual_state = ActualState.STOPPED if st.actual_state != ActualState.ERROR else ActualState.ERROR
+                    st.desired_state = DesiredState.STOPPED
+                    st.current_activity = ""
+                    st.gate_kind = None
+                    st.pending_job_id = None
+                    st.pid = None
+            finally:
+                lock.release()
+            log.info("Agent stopped")
     return exit_code
 
 

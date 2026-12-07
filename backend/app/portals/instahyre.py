@@ -121,7 +121,7 @@ class InstahyreAdapter(PortalAdapter):
         if re.search(r"\b(?:full[ -]?stack|mern)\b", q.keywords, re.I):
             params["skills"] = ("MERN" if "mern" in q.keywords.lower() else "Generative AI"
                                 if re.search(r"\bai\b", q.keywords, re.I) else "FastAPI" if "fastapi" in q.keywords.lower()
-                                else "Python" if "python" in q.keywords.lower() else "React")
+                                else "Python" if "python" in q.keywords.lower() else "Node.js" if "node" in q.keywords.lower() else "React")
         else:
             params["job_functions"] = "/api/v1/job_function/3"
         if q.location:
@@ -134,12 +134,15 @@ class InstahyreAdapter(PortalAdapter):
     async def search(self, query: SearchQuery) -> AsyncIterator[JobPosting]:  # type: ignore[override]
         # The numbered control changes the results in place without changing the URL. Collect the
         # bounded search batch first, since the consumer navigates to each job as soon as it is yielded.
+        from app.portals.discovery import PageProgress
+        progress = PageProgress(query)
         jobs: dict[str, JobPosting] = {}
         await self.engine.goto(self.search_url(query))
         self._check_session()
         for page_no in range(1, max(1, query.max_pages) + 1):
             key, _ = await self.engine.wait_for_any({"cards": T(css=CARD_SELECTORS)}, timeout_ms=12_000)
             if key is None:
+                query.extra.setdefault("metrics",{})["termination"] = "unrecognized_results"
                 break
             await self.engine.scroll_to_load_all(T(css=CARD_SELECTORS), max_rounds=4)
             cards = await extract_cards(self.engine.page, CARD_SELECTORS, CARD_FIELDS, CARD_MULTI, CARD_ATTRS, CARD_FLAGS)
@@ -153,18 +156,18 @@ class InstahyreAdapter(PortalAdapter):
                 jobs[job.external_id] = job
                 if len(jobs) >= query.max_jobs:
                     break
-            if len(jobs) >= query.max_jobs or page_no >= query.max_pages:
+            if not progress.page(jobs) or len(jobs) >= query.max_jobs or page_no >= query.max_pages:
                 break
             pager = self.engine.page.locator('li[ng-click*="nthPage"]').filter(has_text=re.compile(rf"^\s*{page_no + 1}\s*$"))
             if not await pager.count():
                 break
-            heading = self.engine.page.locator("h2").first
-            before = await heading.inner_text()
+            signature = "sels => Array.from(document.querySelectorAll(sels)).map(e => [e.getAttribute('data-opportunity-id'),Array.from(e.querySelectorAll('a[href]')).map(a=>a.href).join(','),e.innerText].join('::')).join('|')"
+            before = await self.engine.page.evaluate(signature, ','.join(CARD_SELECTORS))
             await self.engine.click(pager.first)
             try:
                 await self.engine.page.wait_for_function(
-                    "old => { const h = document.querySelector('h2'); return h && h.innerText !== old }",
-                    arg=before, timeout=6000)
+                    "args => Array.from(document.querySelectorAll(args.selectors)).map(e => [e.getAttribute('data-opportunity-id'),Array.from(e.querySelectorAll('a[href]')).map(a=>a.href).join(','),e.innerText].join('::')).join('|') !== args.before || Array.from(document.querySelectorAll('li.active, [aria-current=page]')).some(e=>e.innerText.trim()===String(args.page))",
+                    arg={"selectors": ','.join(CARD_SELECTORS), "before": before, "page":page_no+1}, timeout=6000)
             except PlaywrightTimeoutError:
                 log.warning("Instahyre did not advance to results page %d", page_no + 1)
                 break
@@ -240,7 +243,8 @@ class InstahyreAdapter(PortalAdapter):
         if decision == SubmitDecision.SUBMITTED_BY_USER:
             text = await self._success(page)
             return ApplyResult(ApplyOutcome.APPLIED if text else ApplyOutcome.MANUAL_ACTION_REQUIRED,
-                               "Submitted by you", confirmation_text=text, submit_attempted=True)
+                               "Submitted by you", confirmation_text=text, submit_attempted=True,
+                               verification="confirmed" if text else "uncertain", evidence=["portal_status: " + text] if text else [])
         self._before = await page_state(page)  # text already on the page never confirms
         await ctx.mark_submit_attempt()
         await self.engine.click(btn)
@@ -277,7 +281,8 @@ class InstahyreAdapter(PortalAdapter):
             out = await ask_and_fill(ctx, page, modal, filler, report.unresolved)
             if await self._success(page):  # you finished it in the browser meanwhile
                 return ApplyResult(ApplyOutcome.APPLIED, "Applied on Instahyre (completed by you)",
-                                   confirmation_text=await self._success(page), submit_attempted=True)
+                                   confirmation_text=await self._success(page), submit_attempted=True,
+                                   verification="confirmed", evidence=["portal_status: applied after manual completion"])
             if out.skipped_by_you:
                 return ApplyResult(ApplyOutcome.REJECTED, "You chose to skip this application", submit_attempted=True)
             if not out.answered or out.still_missing:

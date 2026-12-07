@@ -168,6 +168,8 @@ class NaukriAdapter(PortalAdapter):
         return f"{self.base_url}/{path}?{urlencode(params)}"
 
     async def search(self, query: SearchQuery) -> AsyncIterator[JobPosting]:  # type: ignore[override]
+        from app.portals.discovery import PageProgress
+        progress = PageProgress(query)
         seen: set[str] = set()
         yielded = 0
         for page_no in range(1, max(1, query.max_pages) + 1):
@@ -176,6 +178,9 @@ class NaukriAdapter(PortalAdapter):
             key, _ = await self.engine.wait_for_any(
                 {"cards": T(css=CARD_SELECTORS), "none": NO_RESULTS}, timeout_ms=15_000)
             if key != "cards":
+                if key != "none":
+                    from app.browser.errors import NavigationFailed
+                    raise NavigationFailed("Naukri search showed no recognizable cards or explicit empty-results state")
                 log.info("Naukri: no results on page %d for %r", page_no, query.keywords)
                 break
             await self.engine.scroll_to_load_all(T(css=CARD_SELECTORS), max_rounds=4)
@@ -193,8 +198,9 @@ class NaukriAdapter(PortalAdapter):
                 yielded += 1
                 yield job
                 if yielded >= query.max_jobs:
+                    query.extra.setdefault("metrics",{}).update(pages=page_no,unique_cards=yielded,termination="job_budget")
                     return
-            if new == 0:
+            if not progress.page(seen):
                 break
 
     def _card_to_job(self, c: dict) -> JobPosting | None:
@@ -306,7 +312,8 @@ class NaukriAdapter(PortalAdapter):
         if decision == SubmitDecision.SUBMITTED_BY_USER:
             text = await self._detect_success(page)
             return ApplyResult(ApplyOutcome.APPLIED if text else ApplyOutcome.MANUAL_ACTION_REQUIRED,
-                               "Submitted by you in the browser", confirmation_text=text, submit_attempted=True)
+                               "Submitted by you in the browser", confirmation_text=text, submit_attempted=True,
+                                   verification="confirmed", evidence=["portal_status: " + text])
 
         await self.engine.wait_for_load("load", timeout=10_000, page=page)  # a click before the page is interactive is lost
         self._before = await page_state(page)  # what the page already said (job description...) never confirms
@@ -344,7 +351,8 @@ class NaukriAdapter(PortalAdapter):
             text = await self._detect_success(page)
             if text:
                 return ApplyResult(ApplyOutcome.APPLIED, f"Applied on Naukri ({answered} question(s) answered)",
-                                   confirmation_text=text, submit_attempted=True)
+                                   confirmation_text=text, submit_attempted=True,
+                                   verification="confirmed", evidence=["portal_status: " + text])
             if key == "login":
                 return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, "Naukri asked to log in during apply",
                                    submit_attempted=True)
@@ -392,7 +400,8 @@ class NaukriAdapter(PortalAdapter):
         confirmed = await self._confirm_applied(page, job)
         if confirmed:
             return ApplyResult(ApplyOutcome.APPLIED, f"Applied on Naukri ({answered} question(s) answered)",
-                               confirmation_text=confirmed, submit_attempted=True)
+                               confirmation_text=confirmed, submit_attempted=True,
+                               verification="confirmed", evidence=["portal_status: " + confirmed])
         shot = await self.engine.screenshot(f"naukri-unconfirmed-{job.external_id}")
         if self._still_unapplied and not answered:
             said, evidence, limit = self._apply_refusal

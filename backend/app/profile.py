@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.config import PROJECT_ROOT, get_settings
 
@@ -28,6 +28,7 @@ class _Model(BaseModel):
 
 
 class Personal(_Model):
+    date_of_birth: str = Field(default="", validation_alias=AliasChoices("date_of_birth", "Date_of_Birth"))
     first_name: str = ""
     last_name: str = ""
     email: str = ""
@@ -62,6 +63,7 @@ class Education(_Model):
     start_year: int | None = None
     end_year: int | None = None
     grade: str = ""
+    study_mode: str = ""
 
 
 class WorkExperience(_Model):
@@ -74,9 +76,27 @@ class WorkExperience(_Model):
     technologies: list[str] = Field(default_factory=list)
 
 
+class ExperienceRange(_Model):
+    """Candidate-supplied discipline duration; never substitute its upper bound for exact tenure."""
+    minimum: float = Field(ge=0, le=80)
+    maximum: float | None = Field(default=None, ge=0, le=80)
+    source: str
+    approximate: bool = False
+
+    @model_validator(mode="after")
+    def ordered_bounds(self):
+        if self.maximum is not None and self.maximum < self.minimum:
+            raise ValueError("experience range maximum must be >= minimum")
+        return self
+
+
 class Professional(_Model):
+    employed: bool | None = None
+    last_employer: str = ""
+    last_drawn_ctc_lpa: float | None = None
     current_title: str = ""
     current_company: str = ""
+    experience_ranges: dict[str, ExperienceRange] = Field(default_factory=dict)
     total_experience_years: float | None = None
     relevant_experience_years: float | None = None
     notice_period_days: int | None = None
@@ -104,6 +124,7 @@ class Project(_Model):
     description: str = ""
     technologies: list[str] = Field(default_factory=list)
     outcome: str = ""  # measurable result, only if true (e.g. "reduced page load time by 40%")
+    scope: str = "unspecified"
 
 
 class Skills(_Model):
@@ -156,8 +177,13 @@ class SearchConfig(_Model):
     queries: list[str] = Field(default_factory=lambda: ["Frontend Developer"])
     locations: list[str] = Field(default_factory=list)
     portals: list[str] = Field(default_factory=lambda: ["naukri", "linkedin", "instahyre"])
-    max_pages_per_query: int = 3
-    max_jobs_per_query: int = 50
+    max_pages_per_query: int = Field(default=3,ge=1,le=50)
+    max_jobs_per_query: int = Field(default=50,ge=1,le=2000)
+    max_queries_per_portal: int = Field(default=24,ge=1,le=500)
+    max_unique_jobs_per_portal: int = Field(default=400,ge=1,le=5000)
+    repeat_pages_before_stop: int = Field(default=2,ge=1,le=5)
+    detail_cache_hours: float = Field(default=6,ge=0,le=48)
+    use_ai_for_discovery: bool = False
     max_applications_per_run: int = 15
     max_applications_per_day: int = 40
     posted_within_days: int = 7  # no longer read - the dashboard's job-recency window decides (older profiles still load)
@@ -186,11 +212,19 @@ class ResumeEntry(_Model):
     label: str = ""
     tags: list[str] = Field(default_factory=list)
     default: bool = False
+    approved_sha256: str = ""
 
     @property
     def absolute_path(self) -> Path:
         p = Path(self.path).expanduser()
         return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+
+
+class WorkflowConfig(_Model):
+    # Explicit operator evidence of permission and authorization. Empty by default;
+    # neither a match nor a selected agent mode establishes platform permission.
+    permitted_origins: list[str] = Field(default_factory=list)
+    submission_authorized: bool = False
 
 
 class CustomAnswer(_Model):
@@ -206,6 +240,29 @@ class Diversity(_Model):
     ethnicity: str = ""
 
 
+class CandidateFact(_Model):
+    """Scoped candidate assertion; unknown/negative/range is never replaced with a guessed scalar."""
+    key: str
+    value: str | float | bool | None = None
+    minimum: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
+    maximum: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
+    unit: str = ""
+    scope: str = "general"
+    level: str = "hands_on"
+    verification: str = "unknown"
+    source: str
+    confirmed_at: str = ""
+    expires_at: str = ""
+    approximate: bool = False
+    context: str = ""
+
+    @model_validator(mode="after")
+    def valid_bounds(self):
+        if self.maximum is not None and (self.minimum is None or self.maximum < self.minimum):
+            raise ValueError("fact range requires ordered minimum and maximum")
+        return self
+
+
 class Profile(_Model):
     profile_confirmed: bool = False
     personal: Personal = Field(default_factory=Personal)
@@ -219,6 +276,8 @@ class Profile(_Model):
     projects: list[Project] = Field(default_factory=list)
     custom_answers: list[CustomAnswer] = Field(default_factory=list)
     diversity: Diversity = Field(default_factory=Diversity)
+    candidate_facts: list[CandidateFact] = Field(default_factory=list)
+    workflow: WorkflowConfig = Field(default_factory=WorkflowConfig)
 
     def facts_for_ai(self) -> dict[str, Any]:
         """Compact, factual view of the profile given to the local LLM."""
@@ -229,6 +288,8 @@ class Profile(_Model):
             "current_title": pr.current_title,
             "current_company": pr.current_company,
             "total_experience_years": pr.total_experience_years,
+            "candidate_facts": [f.model_dump() for f in self.candidate_facts],
+            "employment_status": pr.employed,
             "notice_period_days": pr.notice_period_days,
             "summary": pr.summary,
             "highlights": pr.highlights,

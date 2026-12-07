@@ -43,8 +43,8 @@ function JobsInner() {
   }, [status, portal, decision, debouncedQ, appsOnly, sort, anyDate, router]);
 
   const { data, error, refresh } = usePoll(
-    () => api.jobs({ status, portal, decision, q: debouncedQ, applications_only: appsOnly, sort, page, page_size: PAGE_SIZE,
-                     recency: !anyDate }),
+    (signal) => api.jobs({ status, portal, decision, q: debouncedQ, applications_only: appsOnly, sort, page, page_size: PAGE_SIZE,
+                     recency: !anyDate }, signal),
     6000,
     [status, portal, decision, debouncedQ, appsOnly, sort, page, anyDate],
   );

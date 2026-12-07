@@ -7,6 +7,22 @@ import re
 from app.matching.skills import canonicalize
 
 _SPECIAL = [
+    ("Azure DevOps", r"\bazure\s+devops\b"),
+    ("React Hooks", r"\b(?:react\s+)?hooks?\b"),
+    ("Azure OpenAI", r"\bazure\s+openai\b"),
+    ("OpenAI", r"(?<!azure )\bopenai\b"),
+    ("Vector Databases", r"\bvector\s+(?:databases?|dbs?|stores?)\b"),
+    ("Qdrant", r"\bqdrant\b"),
+    ("LangChain", r"\blangchain\b"),
+    ("LangGraph", r"\blanggraph\b"),
+    ("Apollo Client", r"\bapollo client\b"),
+    ("Apollo Server", r"\bapollo server\b"),
+    ("Module Federation", r"\bmodule federation\b"),
+    ("Service Workers", r"\bservice workers?\b"),
+    ("Offline Support", r"\boffline support\b"),
+    ("Push Notifications", r"\bpush notifications\b"),
+    ("Workbox", r"\bworkbox\b"),
+    ("Codex", r"\bcodex\b"),
     ("Claude Code", r"\bclaude\s*code\b"),
     ("Claude AI", r"\bclaude\s+(?:ai|chat)\b"),
     ("Claude (unspecified)", r"\bclaude\b(?!\s*(?:code|ai|chat)\b)"),

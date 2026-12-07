@@ -6,7 +6,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.answers.question_bank import Answer, QuestionContext, normalize_question
@@ -64,7 +64,7 @@ def upsert_job(s: Session, p: JobPosting, *, run_id: int | None = None, query: s
     job.salary_text = p.salary_text or job.salary_text
     job.posted_text = p.posted_text or job.posted_text
     record_posted(job, p)
-    if p.description and len(p.description) >= len(job.description or ""):
+    if p.description and (p.details_loaded or len(p.description) >= len(job.description or "")):
         job.description = p.description
     elif not job.description and p.snippet:
         job.description = p.snippet
@@ -100,7 +100,8 @@ def record_posted(job: Job, p: JobPosting | Any) -> None:
         new_rank, old_rank = rank(new.source, new.open_ended), rank(job.posted_source or "label", bool(job.posted_open_ended))
         if new_rank < old_rank:
             return
-        if new_rank == old_rank and new.at >= job.posted_at - timedelta(hours=1):
+        confirmed_repost = new.source == "page" and bool(re.search(r"reposted",p.posted_text or "",re.I))
+        if new_rank == old_rank and new.at >= job.posted_at - timedelta(hours=1) and not confirmed_repost:
             # the same kind of evidence, read again: "1 day ago" yesterday and "2 days ago" today are one date. Only
             # a clearly earlier one replaces it (an estimate errs towards older) - and a listing seen again
             # unchanged leaves its record untouched
@@ -110,20 +111,9 @@ def record_posted(job: Job, p: JobPosting | Any) -> None:
 
 
 def find_duplicate(s: Session, job: Job, days: int = 60) -> Job | None:
-    """Same company+title already applied/applying via another portal (or another listing id)."""
-    if not job.fingerprint or job.fingerprint.startswith("|"):
-        return None
-    since = utcnow() - timedelta(days=days)
-    return s.scalar(
-        select(Job).where(
-            Job.fingerprint == job.fingerprint,
-            Job.id != job.id,
-            or_(Job.status.in_([JobStatus.APPLIED, JobStatus.ALREADY_APPLIED, JobStatus.APPLYING,
-                                JobStatus.AWAITING_APPROVAL]), Job.application.has(Application.submit_attempted.is_(True)),
-                Job.application.has(Application.confirmed.is_(True))),
-            Job.updated_at >= since,
-        ).limit(1)
-    )
+    """Confirmed identity only; weak company/title similarity is a separate review."""
+    from app.portals.discovery import discovery_duplicate
+    return discovery_duplicate(s, job, include_queued=False)[0]
 
 
 def save_match(s: Session, job: Job, result: dict[str, Any]) -> None:
@@ -177,6 +167,18 @@ def _jsonable(d: dict) -> dict:
 def start_application(s: Session, job: Job, mode: AgentMode | str, *, resume_id: str | None,
                       resume_path: str | None, target: str = "portal") -> Application:
     app = job.application
+    if app is not None and (app.confirmed or app.submit_attempted):
+        raise ValueError("An existing confirmed or uncertain submission cannot be restarted")
+    if app is not None and app.attempts:
+        add_event(s, job.id, "application_attempt_archived", "Preserved previous attempt before preparation",
+                  application_id=app.id, data={
+                      "attempt": app.attempts, "status": app.status, "last_step": app.last_step,
+                      "started_at": str(app.started_at), "finished_at": str(app.finished_at),
+                      "resume_id": app.resume_id, "resume_path": app.resume_path,
+                      "failure_reason": app.failure_reason, "manual_action_reason": app.manual_action_reason,
+                      "final_url": app.final_url, "resume_url": app.resume_url,
+                      "answers": {str(q.id): {c.name: getattr(q, c.name) for c in q.__table__.columns}
+                                  for q in app.answers}})
     if app is None:
         app = Application(job_id=job.id)
         s.add(app)
@@ -193,9 +195,6 @@ def start_application(s: Session, job: Job, mode: AgentMode | str, *, resume_id:
     app.manual_action_reason = ""
     app.review_decision = None
     app.last_step = "started"
-    if app.id is not None:
-        for qa in list(app.answers):
-            s.delete(qa)
     job.status = JobStatus.APPLYING
     s.flush()
     return app
@@ -204,7 +203,11 @@ def start_application(s: Session, job: Job, mode: AgentMode | str, *, resume_id:
 def record_answer(s: Session, application_id: int, q: QuestionContext, a: Answer) -> QuestionAnswer:
     nq = normalize_question(q.question)
     existing = s.scalar(select(QuestionAnswer).where(QuestionAnswer.application_id == application_id,
-                                                     QuestionAnswer.normalized_question == nq))
+                                                     QuestionAnswer.normalized_question == nq)
+                        .order_by(QuestionAnswer.id.desc()))
+    app = s.get(Application, application_id)
+    if existing is not None and app is not None and existing.created_at < app.started_at:
+        existing = None  # a new attempt appends answers; earlier attempt rows remain evidence
     row = existing or QuestionAnswer(application_id=application_id, question=q.question[:2000],
                                      normalized_question=nq)
     row.field_type = q.field_type
@@ -218,8 +221,7 @@ def record_answer(s: Session, application_id: int, q: QuestionContext, a: Answer
     row.category = (a.category or "")[:32]
     row.mode = (a.mode or "")[:24]
     row.sources = list(dict.fromkeys(a.sources or []))[:20]
-    if a.verified is not None:
-        row.verified = a.verified
+    row.verified = a.verified
     if existing is None:
         s.add(row)
     s.flush()

@@ -10,7 +10,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.ai.provider import get_provider
 from app.api.serializers import event_dict, memory_dict, qa_dict
@@ -87,7 +87,9 @@ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @router.get("/events")
 def recent_events(limit: int = Query(50, ge=1, le=300), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    rows = db.scalars(select(ApplicationEvent).order_by(ApplicationEvent.id.desc()).limit(limit)).all()
+    rows = db.scalars(select(ApplicationEvent).options(
+        joinedload(ApplicationEvent.job).load_only(Job.title, Job.company)
+    ).order_by(ApplicationEvent.id.desc()).limit(limit)).all()
     return [event_dict(e) | {"job_title": e.job.title if e.job else None,
                              "job_company": e.job.company if e.job else None} for e in rows]
 
@@ -99,20 +101,35 @@ def pending_questions(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
         select(QuestionAnswer, Job)
         .join(Application, Application.id == QuestionAnswer.application_id)
         .join(Job, Job.id == Application.job_id)
-        .where(QuestionAnswer.needs_review.is_(True),
+        .where(or_(QuestionAnswer.needs_review.is_(True), QuestionAnswer.answer.is_(None),
+                   QuestionAnswer.answer == "", QuestionAnswer.verified.is_(False)),
+               QuestionAnswer.required.is_(True),
                Job.status.in_([JobStatus.MANUAL_ACTION_REQUIRED, JobStatus.AWAITING_APPROVAL, JobStatus.DRY_RUN,
                                JobStatus.FAILED, JobStatus.QUEUED]))
         .order_by(QuestionAnswer.id.desc()).limit(300)
     ).all()
-    seen: set[str] = set()
+    from app.answers.answerer import canonical_key
+    from app.answers.options import choice_labels
+    from app.answers.memory_policy import consent_question
+    from app.engine.needs_you import is_decision, pending_questions as current_pending
+    seen = set()
+    current = {}
     out = []
     for qa, job in rows:
-        if qa.normalized_question in seen:
+        if job.id not in current:
+            current[job.id] = {q.id for q in current_pending(job)}
+        if qa.id not in current[job.id]:
             continue
-        seen.add(qa.normalized_question)
+        key = canonical_key(qa.question) or qa.normalized_question
+        scope = str(job.id) if consent_question(qa.question) else job.company if is_decision(qa.question, qa.category) else "candidate"
+        group = (key, scope, qa.field_type, tuple(choice_labels(qa.options)))
+        if group in seen:
+            continue
+        seen.add(group)
         if saved_answer(db, qa.question, company=job.company, portal=job.portal, title=job.title) is not None:
             continue  # (an answer saved for another employer / job does not answer it here)
-        out.append(qa_dict(qa) | {"job_id": job.id, "job_title": job.title, "job_company": job.company})
+        out.append(qa_dict(qa) | {"job_id": job.id, "job_title": job.title, "job_company": job.company,
+                                 "reusable_key": key, "reuse_scope": scope})
     return out
 
 

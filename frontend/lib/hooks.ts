@@ -3,26 +3,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Fetch data and refresh it every `intervalMs` (pauses while the tab is hidden). */
-export function usePoll<T>(fetcher: () => Promise<T>, intervalMs = 3000, deps: unknown[] = []) {
+export function usePoll<T>(fetcher: (signal?: AbortSignal) => Promise<T>, intervalMs = 3000, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const fetcherRef = useRef(fetcher);
   const requestId = useRef(0);
   const inFlight = useRef(false);
+  const controller = useRef<AbortController | null>(null);
   fetcherRef.current = fetcher;
 
   const refresh = useCallback(async () => {
     const id = ++requestId.current;
+    controller.current?.abort();
+    const request = new AbortController();
+    controller.current = request;
     inFlight.current = true;
     try {
-      const d = await fetcherRef.current();
+      const d = await fetcherRef.current(request.signal);
       if (id === requestId.current) {
         setData(d);
         setError(null);
       }
     } catch (e) {
-      if (id === requestId.current) setError(e instanceof Error ? e.message : String(e));
+      if (id === requestId.current && !request.signal.aborted && !(e instanceof Error && e.name === "AbortError")) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       if (id === requestId.current) {
         inFlight.current = false;
@@ -32,20 +38,24 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs = 3000, deps: u
   }, []);
 
   useEffect(() => {
-    let timer: ReturnType<typeof setInterval> | null = null;
     setLoading(true);
-    setData(null); // values fetched for previous filters must not appear beneath the new selection
+    setData(null); // data from old filters must not appear under a new selection
     setError(null);
     refresh();
-    if (intervalMs > 0) {
-      timer = setInterval(() => {
-        if (!inFlight.current && (typeof document === "undefined" || !document.hidden)) refresh();
-      }, intervalMs);
-    }
     return () => {
-      ++requestId.current; // invalidate work from the old filters or an unmounted component
-      if (timer) clearInterval(timer);
+      ++requestId.current;
+      controller.current?.abort();
+      inFlight.current = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refresh, ...deps]);
+
+  useEffect(() => {
+    if (intervalMs <= 0) return;
+    const timer = setInterval(() => {
+      if (!inFlight.current && (typeof document === "undefined" || !document.hidden)) refresh();
+    }, intervalMs);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intervalMs, refresh, ...deps]);
 

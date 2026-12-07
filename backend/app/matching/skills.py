@@ -114,7 +114,9 @@ _SKILLS: list[SkillDef] = [
     SkillDef("GCP", "devops", r"\bgcp\b|\bgoogle\s+cloud\b", 0.6),
     SkillDef("Docker", "devops", r"\bdocker\b", 0.6),
     SkillDef("Kubernetes", "devops", r"\bkubernetes\b|\bk8s\b|\bhelm\b", 1.0),
-    SkillDef("Terraform", "devops", r"\bterraform\b|\bansible\b|\bcloudformation\b", 1.2),
+    SkillDef("Terraform", "devops", r"\bterraform\b", 1.2),
+    SkillDef("CloudFormation", "devops", r"\b(?:AWS\s+)?cloudformation\b", 1.2),
+    SkillDef("Ansible", "devops", r"\bansible\b", 1.2),
     SkillDef("Jenkins", "devops", r"\bjenkins\b", 0.6),
     SkillDef("Linux", "devops", r"\blinux\b|\bshell\s+scripting\b|\bbash\b", 0.6),
     # --- Mobile ---------------------------------------------------------
@@ -163,14 +165,21 @@ def skill_def(name: str) -> SkillDef | None:
 
 def extract_skills(text: str) -> dict[str, int]:
     """Return canonical skill -> number of mentions found in ``text``."""
+    if len(text or "") > 64_000:
+        return dict(_extract_skills.__wrapped__(text))
+    return dict(_extract_skills(text))  # callers may mutate their result
+
+
+@lru_cache(maxsize=128)
+def _extract_skills(text: str) -> tuple[tuple[str, int], ...]:
     if not text:
-        return {}
+        return ()
     found: dict[str, int] = {}
     for s, rx in _compiled():
         n = len(rx.findall(text))
         if n:
             found[s.name] = n
-    return found
+    return tuple(found.items())
 
 
 def canonicalize(skill: str) -> str:

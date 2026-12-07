@@ -20,7 +20,7 @@ def _job(s, portal: str, ext: str, title: str = "Senior Frontend Engineer", comp
     return job
 
 
-def test_the_same_role_on_another_portal_or_listing_is_a_duplicate(clean_db):
+def test_same_company_and_title_are_only_potential_across_portals(clean_db):
     with session_scope() as s:
         applied = _job(s, "naukri", "d-1")
         set_status(s, applied, JobStatus.APPLIED, "Applied on Naukri")
@@ -28,7 +28,10 @@ def test_the_same_role_on_another_portal_or_listing_is_a_duplicate(clean_db):
         relisted = _job(s, "naukri", "d-3", title="senior  frontend engineer", company="KITCO LABS")  # the same, re-listed
         other_role = _job(s, "linkedin", "d-4", title="Frontend Engineer")
         other_company = _job(s, "linkedin", "d-5", company="Other Labs")
-        assert find_duplicate(s, twin).id == applied.id and find_duplicate(s, relisted).id == applied.id
+        from app.portals.discovery import discovery_duplicate
+        assert find_duplicate(s, twin) is None and find_duplicate(s, relisted) is None
+        assert discovery_duplicate(s, twin, include_queued=False)[1].id == applied.id
+        assert discovery_duplicate(s, relisted, include_queued=False) == (None, None)
         assert find_duplicate(s, other_role) is None and find_duplicate(s, other_company) is None
         assert find_duplicate(s, applied) is None  # a job is not its own duplicate
 
@@ -44,7 +47,9 @@ def test_only_work_that_was_or_is_being_sent_blocks_the_other_listing(clean_db, 
         first = _job(s, "naukri", "d-1")
         set_status(s, first, status, "x")
         twin = _job(s, "linkedin", "d-2")
-        assert (find_duplicate(s, twin) is not None) is blocks
+        from app.portals.discovery import discovery_duplicate
+        assert find_duplicate(s, twin) is None
+        assert (discovery_duplicate(s, twin, include_queued=False)[1] is not None) is blocks
 
 
 def test_an_application_from_long_ago_does_not_block_a_new_opening(clean_db):
@@ -80,8 +85,8 @@ def test_applied_and_possibly_sent_jobs_are_not_requeued_by_a_click(api):
     with session_scope() as s:
         assert s.get(Job, done_id).status == JobStatus.APPLIED
         assert s.get(Job, unsure_id).status == JobStatus.MANUAL_ACTION_REQUIRED
-    # only your explicit confirmation (after checking the site) lets it be tried again
-    assert api.post(f"/api/jobs/{unsure_id}/action", json={"action": "retry", "force": True}).status_code == 200
+    # A force flag is not proof that the earlier request failed; only verification is permitted.
+    assert api.post(f"/api/jobs/{unsure_id}/action", json={"action": "retry", "force": True}).status_code == 409
 
 
 def test_unconfirmed_submit_holds_duplicate_on_other_portal(clean_db):
@@ -90,4 +95,6 @@ def test_unconfirmed_submit_holds_duplicate_on_other_portal(clean_db):
         application = start_application(db, first, AgentMode.AUTO, resume_id=None, resume_path=None)
         application.submit_attempted = True
         set_status(db, first, JobStatus.MANUAL_ACTION_REQUIRED, "Confirmation still pending")
-        assert find_duplicate(db, _job(db, "naukri", "duplicate")).id == first.id
+        twin = _job(db, "naukri", "duplicate")
+        first.external_url = twin.external_url = "https://ats.test/jobs/REQ-123"
+        assert find_duplicate(db, twin).id == first.id

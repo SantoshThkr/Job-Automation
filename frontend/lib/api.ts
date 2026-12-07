@@ -175,6 +175,8 @@ export interface EventItem {
 }
 
 export interface Application {
+  workflow_state?: string;
+  hold_category?: string;
   id: number;
   status: string;
   mode: string;
@@ -284,6 +286,7 @@ export interface NeedsYouQuestion {
 }
 
 export interface NeedsYouItem {
+  hold_category?: string;
   job_id: number;
   company: string;
   title: string;
@@ -388,7 +391,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     headers: init?.body instanceof FormData ? init?.headers : { "Content-Type": "application/json", ...init?.headers },
@@ -407,12 +410,53 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+// Share only concurrent reads. No stale result cache; mutations invalidate pending reads.
+type PendingRead = { controller: AbortController; promise: Promise<unknown>; users: number };
+const pendingReads = new Map<string, PendingRead>();
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (init?.method && init.method !== "GET") {
+    for (const entry of pendingReads.values()) entry.controller.abort();
+    pendingReads.clear();
+    return fetchJson<T>(path, init);
+  }
+  const signal = init?.signal;
+  if (signal?.aborted) throw new DOMException("Request cancelled", "AbortError");
+  let entry = pendingReads.get(path);
+  if (!entry) {
+    const controller = new AbortController();
+    const created: PendingRead = { controller, promise: Promise.resolve(), users: 0 };
+    created.promise = fetchJson<T>(path, { ...init, signal: controller.signal }).finally(() => {
+      if (pendingReads.get(path) === created) pendingReads.delete(path);
+    });
+    entry = created;
+    pendingReads.set(path, entry);
+  }
+  const current = entry;
+  ++current.users;
+  return new Promise<T>((resolve, reject) => {
+    let done = false;
+    const finish = (error: unknown, value?: unknown) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener("abort", cancel);
+      if (--current.users === 0) {
+        current.controller.abort();
+        if (pendingReads.get(path) === current) pendingReads.delete(path);
+      }
+      if (error) reject(error); else resolve(value as T);
+    };
+    const cancel = () => finish(new DOMException("Request cancelled", "AbortError"));
+    signal?.addEventListener("abort", cancel, { once: true });
+    current.promise.then((value) => finish(null, value), (error) => finish(error));
+  });
+}
+
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
 
 export const api = {
-  stats: () => request<Stats>("/api/stats"),
-  agent: () => request<AgentState>("/api/agent"),
+  stats: (signal?: AbortSignal) => request<Stats>("/api/stats", { signal }),
+  agent: (signal?: AbortSignal) => request<AgentState>("/api/agent", { signal }),
   start: (mode: Mode, portals: Portal[]) => post<AgentState>("/api/agent/start", { mode, portals }),
   pause: () => post<AgentState>("/api/agent/pause"),
   resume: () => post<AgentState>("/api/agent/resume"),
@@ -422,23 +466,23 @@ export const api = {
     request<AgentState>("/api/agent/recency", { method: "PUT", body: JSON.stringify(choice) }),
   gate: (response: "approve" | "reject", job_id?: number | null, answers?: Record<string, string>) =>
     post<AgentState>("/api/agent/gate", { response, job_id: job_id ?? null, answers: answers ?? null }),
-  runs: (limit = 10) => request<RunItem[]>(`/api/agent/runs?limit=${limit}`),
+  runs: (limit = 10, signal?: AbortSignal) => request<RunItem[]>(`/api/agent/runs?limit=${limit}`, { signal }),
   runBreakdown: (id: number, audit = false) => request<RunBreakdown>(`/api/agent/runs/${id}/breakdown${audit ? "?audit=true" : ""}`),
-  jobs: (params: Record<string, string | number | boolean | undefined>) => {
+  jobs: (params: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) => {
     const q = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== "" && v !== false) q.set(k, String(v));
     });
-    return request<JobList>(`/api/jobs?${q}`);
+    return request<JobList>(`/api/jobs?${q}`, { signal });
   },
-  job: (id: number | string) => request<JobDetail>(`/api/jobs/${id}`),
+  job: (id: number | string, signal?: AbortSignal) => request<JobDetail>(`/api/jobs/${id}`, { signal }),
   jobAction: (id: number, action: string, extra: Record<string, unknown> = {}) =>
     post<JobDetail>(`/api/jobs/${id}/action`, { action, ...extra }),
   reevaluate: (id: number, useAi: boolean) => post<JobDetail>(`/api/jobs/${id}/reevaluate?use_ai=${useAi}`),
-  events: (limit = 40) => request<EventItem[]>(`/api/events?limit=${limit}`),
+  events: (limit = 40, signal?: AbortSignal) => request<EventItem[]>(`/api/events?limit=${limit}`, { signal }),
   pendingQuestions: () => request<QA[]>("/api/questions/pending"),
-  needsYou: (includeParked = false) =>
-    request<NeedsYouResponse>(`/api/needs-you${includeParked ? "?include_parked=true" : ""}`),
+  needsYou: (includeParked = false, signal?: AbortSignal) =>
+    request<NeedsYouResponse>(`/api/needs-you${includeParked ? "?include_parked=true" : ""}`, { signal }),
   answerNeedsYou: (jobId: number, answers: { question: string; answer: string; scope: AnswerScope }[]) =>
     request<{ live: boolean; requeued: boolean; resume: string; resume_note: string; status: string }>(
       `/api/needs-you/${jobId}/answers`, { method: "POST", body: JSON.stringify({ answers }) }),
@@ -448,7 +492,7 @@ export const api = {
   updateMemory: (id: number, answer: string) =>
     request<MemoryItem & { requeued_jobs?: number[] }>(`/api/answers/memory/${id}`, { method: "PUT", body: JSON.stringify({ answer }) }),
   deleteMemory: (id: number) => request<{ ok: boolean }>(`/api/answers/memory/${id}`, { method: "DELETE" }),
-  profile: () => request<ProfileResponse>("/api/profile"),
+  profile: (signal?: AbortSignal) => request<ProfileResponse>("/api/profile", { signal }),
   updateSettings: (body: Record<string, unknown>) =>
     request<{ ok: boolean }>("/api/profile/settings", { method: "PUT", body: JSON.stringify(body) }),
   resumes: () => request<Resume[]>("/api/resumes"),

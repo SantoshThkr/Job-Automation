@@ -44,7 +44,32 @@ async def ask_and_fill(ctx: ApplyContext, page, root: Root, filler: FormFiller,
     if answers is None:
         return AskOutcome(False, skipped_by_you=ctx.last_gate == GateResult.REJECT, still_missing=labels)
     if not answers:  # you completed the fields directly in the browser
-        return AskOutcome(True)
+        from app.browser.forms import scan_fields
+        from app.answers.memory_policy import consent_question
+        fields = {f.id: f for f in await scan_fields(root)}
+        missing = []
+        for item in items:
+            current = fields.get(item.field.id)
+            if current is None or current.is_empty:
+                missing.append(item.question or item.field.label)
+                continue
+            if consent_question(item.question or current.label) and current.value == item.field.value:
+                missing.append(item.question or current.label)
+                continue  # Continue alone does not authorize a prechecked consent
+            loc = root.locator(current.selector).first
+            verified, problem = await filler.verify(loc, current, current.value, root)
+            if not verified or problem:
+                missing.append(item.question or item.field.label)
+                continue
+            if ctx.record_answer is not None:
+                q = QuestionContext(question=item.question or current.label, field_type=current.type,
+                                    options=current.option_labels, required=current.required,
+                                    job=ctx.job.to_job_input(), portal=ctx.portal)
+                await ctx.record_answer(current, q, Answer(current.value, 1.0, "user", note="entered by you; verified in form",
+                                                          mode="user", sources=["you"], verified=True))
+            if current.value != item.field.value:
+                await ctx.save_user_answer(item.question or current.label, current.value)
+        return AskOutcome(not missing, still_missing=missing)
     missing: list[str] = []
     for i in items:
         value = answers.get(i.field.id)
@@ -57,7 +82,7 @@ async def ask_and_fill(ctx: ApplyContext, page, root: Root, filler: FormFiller,
             missing.append(label)
             continue
         verified, problem = await filler.verify(loc, i.field, value, root)
-        if problem:
+        if not verified or problem:
             await ctx.event("form_rejected", f"The form did not accept your answer to '{label[:80]}': {problem}",
                             level="warning")
             missing.append(label)

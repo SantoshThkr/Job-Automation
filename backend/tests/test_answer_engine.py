@@ -32,7 +32,7 @@ def q(question, field_type="text", options=None, required=True, max_length=None,
 
 
 @pytest.fixture
-def candidate(profile):
+def candidate(profile, clean_db):
     p = profile.model_copy(deep=True)
     p.professional.last_working_day = "15 November 2026"
     p.professional.serving_notice = True
@@ -99,11 +99,11 @@ async def test_relocation_and_locations(engine):
     assert "Bengaluru" in a.value
 
 
-async def test_experience_years_explicit_and_derived(engine):
+async def test_experience_years_require_explicit_tenure(engine):
     a = await engine.answer(q("How many years of React experience do you have?", "number"))
     assert a.value == "6"  # skills.years
     a = await engine.answer(q("Years of experience with Redux", "number"))
-    assert a.value == "3.5" and a.mode == "derived"  # Pixel Labs 2017-07 .. 2021-03 lists Redux
+    assert a.value is None and a.needs_review  # Role dates do not establish Redux tenure.
     a = await engine.answer(q("Total years of experience", "select", ["0-3", "4-6", "7-10", "10+"]))
     assert a.value == "7-10"
 
@@ -247,11 +247,11 @@ async def test_ai_inflating_the_role_is_rejected(candidate):
     assert "managed" not in a.value and a.mode == "composed"
 
 
-def test_knowledge_derives_skill_years_from_dates(candidate):
+def test_knowledge_does_not_derive_skill_years_from_dates(candidate):
     from datetime import date
 
     k = CandidateKnowledge(candidate, today=date(2026, 10, 7))
     yrs, src = k.skill_years("Redux")  # not in skills.years: Pixel Labs 2017-07 .. 2021-03 lists it
-    assert 3.6 < yrs < 3.75 and src == ["professional.work_history[1]"]
+    assert yrs is None and src == []
     assert k.skill_years("React")[0] == 6  # explicit skills.years wins
     assert k.skill_years("Kubernetes") == (None, [])

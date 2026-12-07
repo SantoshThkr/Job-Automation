@@ -51,8 +51,11 @@ class JobAnalysis:
     backend_skills: list[str] = field(default_factory=list)
     measured_frontend: float | None = None  # frontend share of the technologies the description names; None: none
 
+    requirements: dict = field(default_factory=dict)
+
     def to_dict(self) -> dict:
         return {
+            "requirements": self.requirements,
             "title_category": self.title_category,
             "title_seniority": self.title_seniority,
             "skills": self.skills,
@@ -515,6 +518,11 @@ def analyze_job(job: JobInput) -> JobAnalysis:
         ratio = 0.7 * (fe / (fe + be)) + 0.3 * prior
     else:
         ratio = prior if category in _TITLE_PRIOR and category not in {"generic", "other"} else None
+
+    # An employer's explicit work split is stronger evidence than technology mention counts.
+    stated = re.search(r"(?:front[ -]?end|Angular\s*/\s*Frontend)\s*:\s*(100|\d{1,2})\s*%", description, re.I)
+    if stated:
+        ratio = int(stated[1]) / 100
 
     exp_lo, exp_hi, exp_source, exp_note, exp_conflict = posting_experience(job)
 

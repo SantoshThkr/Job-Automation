@@ -186,31 +186,34 @@ class BrowserEngine:
             return  # use_page() runs for every tab switch: the listener is attached once per page
         self._watched.add(id(page))
         page.on("crash", lambda p: self._crashed_pages.add(id(p)))
-        page.on("close", lambda p: self._watched.discard(id(p)))
+        def closed(p):
+            self._watched.discard(id(p))
+            self._crashed_pages.discard(id(p))
+        page.on("close", closed)
 
     async def stop(self) -> None:
+        cancelled = None
         try:
-            if self._context is not None and not self._context_closed:
-                await self._context.close()
-        except Exception as exc:  # pragma: no cover - best effort
-            log.debug("context close: %s", exc)
-        try:
-            if self._browser is not None:
-                await self._browser.close()
-        except Exception:  # pragma: no cover
-            pass
-        try:
-            if self._pw is not None:
-                await self._pw.stop()
-        except Exception:  # pragma: no cover
-            pass
-        self._context = None
-        self._browser = None
-        self._page = None
-        self._pw = None
-        self._watched.clear()
-        self._crashed_pages.clear()
+            for owner, method in ((self._context if not self._context_closed else None, "close"),
+                                  (self._browser, "close"), (self._pw, "stop")):
+                if owner is None:
+                    continue
+                try:
+                    await asyncio.wait_for(getattr(owner, method)(), timeout=5)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc  # finish releasing owned resources, then honor cancellation
+                except Exception as exc:  # cleanup is bounded and best effort
+                    log.debug("browser cleanup %s: %s", method, exc)
+        finally:
+            self._context = None
+            self._browser = None
+            self._page = None
+            self._pw = None
+            self._watched.clear()
+            self._crashed_pages.clear()
         log.info("Browser stopped")
+        if cancelled is not None:
+            raise cancelled
 
     @property
     def alive(self) -> bool:

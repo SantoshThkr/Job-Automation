@@ -74,15 +74,16 @@ def _orch(portal, profile):
 
 
 @pytest.mark.parametrize("portal_cls", [_SamePortal])
-async def test_a_portal_that_repeats_itself_is_not_searched_on_and_on(clean_db, profile, portal_cls):
+async def test_repetitive_feed_respects_budget_without_global_exhaustion(clean_db, profile, portal_cls):
     portal = portal_cls()
     o = _orch(portal, profile)
+    o.profile.search.max_queries_per_portal = 6
     await o.discover_portal("instahyre")
     # the first search finds the two jobs; then REDUNDANT_SEARCHES searches bring nothing new - and it stops there
-    assert len(portal.searched) == 1 + REDUNDANT_SEARCHES < 12
+    assert len(portal.searched) == 6 < 12
     assert o.stats["unique_listings"] == 2 and o.stats["discovered"] == 2 * len(portal.searched)
     assert o.stats["repeat_sightings"] == o.stats["discovered"] - 2
-    assert o.stats["searches_skipped_redundant"] == 12 - len(portal.searched)
+    assert o.stats["searches_skipped_redundant"] == 0  # budget exhaustion is not proof that other tracks are empty
 
 
 async def test_a_portal_that_finds_new_jobs_is_searched_fully(clean_db, profile):

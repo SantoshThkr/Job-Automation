@@ -21,7 +21,7 @@ def q(question, field_type="text", options=None, required=True, portal="linkedin
 
 
 @pytest.fixture
-def answerer(profile):
+def answerer(profile, clean_db):
     return Answerer(profile, None, min_confidence=0.75)
 
 
@@ -73,11 +73,10 @@ async def test_mobile_development_question_is_not_a_phone_field(answerer):
     assert a.value != "9812345678"
 
 
-async def test_skill_years_are_derived_from_work_history(answerer):
-    # Redux years are not set in skills.years, but Pixel Labs (2017-07 .. 2021-03) lists Redux
+async def test_skill_years_are_not_inferred_from_whole_role_dates(answerer):
+    # A technology listed during employment does not prove continuous tenure.
     a = await answerer.answer(q("How many years of experience do you have with Redux?", "number"))
-    assert a.value == "3.5" and a.mode == "derived" and not a.needs_review
-    assert "work-history" in a.note
+    assert a.value is None and a.needs_review
 
 
 async def test_missing_fact_goes_to_manual_review(answerer):

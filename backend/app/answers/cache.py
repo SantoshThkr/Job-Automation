@@ -41,8 +41,8 @@ class VerifiedAnswerCache:
                 if re.fullmatch(r"[\w.+# -]+ experience\.?", simple) and len(simple.split()) <= 5:
                     context["question"] = "technical experience: " + intent.skill_focus[0].lower()
             context["portal"] = ""  # same question/control/job evidence may be reused across portals
-        from app.answers.knowledge import CandidateKnowledge
-        context["evidence_revision"] = hashlib.sha256(CandidateKnowledge(self._profile).corpus().encode()).hexdigest()
+        from app.candidate import CandidateEvidence
+        context["evidence_revision"] = CandidateEvidence(self._profile).revision()
         context["profile_rev"] = self.profile_rev
         context["day"] = datetime.now(local_tz()).date().isoformat()  # date derivations change with the local day
         return hashlib.sha256(json.dumps(context, sort_keys=True, default=str).encode()).hexdigest()
