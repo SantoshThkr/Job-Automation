@@ -22,7 +22,7 @@ export function SavedAnswers({ items, onChange }: { items: MemoryItem[]; onChang
     <div className="card">
       <h2>Saved answers</h2>
       <p className="muted small">
-        Answers you gave for questions the assistant could not answer. Reused automatically - the most specific one
+        Answers you gave for questions the assistant could not answer. Only active, validated and context-compatible answers can be reused. The most specific one
         that applies wins (this job, then this company, then this portal, then everywhere).
       </p>
       {!items.length && <p className="muted small">None yet.</p>}
@@ -31,6 +31,12 @@ export function SavedAnswers({ items, onChange }: { items: MemoryItem[]; onChang
       </ul>
     </div>
   );
+}
+
+export function answerStatus(m: MemoryItem): string {
+  if (m.status === "quarantined") return "quarantined";
+  if (m.expires_at && new Date(m.expires_at.endsWith("Z") ? m.expires_at : m.expires_at + "Z").getTime() <= Date.now()) return "expired";
+  return m.status || "active";
 }
 
 function SavedAnswerRow({ m, onChange }: { m: MemoryItem; onChange: () => void }) {
@@ -50,7 +56,8 @@ function SavedAnswerRow({ m, onChange }: { m: MemoryItem; onChange: () => void }
           <textarea aria-label={`Corrected answer for: ${m.question}`} value={value} rows={2}
             onChange={(e) => setValue(e.target.value)} />
         ) : m.answer}
-        {" "}<span className="muted">· used {m.times_used}× · reused {scopeLabel(m)}</span>
+        {" "}<span className="muted">· used {m.times_used}× · {answerStatus(m)} · {m.scope === "company" || m.scope === "job" ? "employer-specific · " : ""}{m.reuse_eligible === false || answerStatus(m) !== "active" ? "not reusable" : `reusable ${scopeLabel(m)}`}
+          {m.quarantine_reason && <> · {m.quarantine_reason}</>}</span>
         {error && <span className="lvl-error"> · {error}</span>}
       </span>
       <span className="row">

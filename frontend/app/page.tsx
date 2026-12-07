@@ -64,9 +64,9 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {profile.data && !profile.data.ready_for_submission && (
+      {profile.data && !(profile.data.profile_ready ?? profile.data.ready_for_submission) && (
         <div className="alert warn">
-          <div className="title">Profile not ready for real submissions</div>
+          <div className="title">Candidate profile needs attention</div>
           <p>
             {blocking.length} item(s) to fix in <code>config/profile.json</code> - Dry Run still works.{" "}
             <Link href="/settings">See details →</Link>
@@ -78,9 +78,9 @@ export default function DashboardPage() {
 
       <p className="small muted">All-time totals. Eligibility does not authorize an application. Workflow holds can overlap.</p>
       {s && <div className="card small">
-        <div><strong>Discovery:</strong> {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
+        <div><strong>Discovery:</strong> Latest run #{s.latest_run_id ?? "—"}: {s.raw_sightings ?? 0} raw sightings · {s.unique_jobs ?? 0} unique jobs. All time: {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
         <div><strong>Matching:</strong> {s.relevant_jobs} eligible · {s.matching_skipped ?? 0} rejected · {s.matching_review ?? 0} require review</div>
-        <div><strong>Application workflow:</strong> {s.resume_coverage_holds ?? 0} resume coverage holds · {s.screening_holds ?? 0} screening holds · {s.permission_holds ?? 0} permission holds · {s.submission_failures ?? 0} submission failures · {s.uncertain_submissions ?? 0} uncertain submissions</div>
+        <div><strong>Application workflow:</strong> {s.queued ?? 0} queued · {s.actual_submission_attempts ?? 0} actual submission attempts · {s.confirmed_submissions ?? 0} confirmed submissions · {s.resume_coverage_holds ?? 0} resume coverage holds · {s.screening_holds ?? 0} screening holds · {s.permission_holds ?? 0} permission holds · {s.submission_failures ?? 0} submission failures · {s.uncertain_submissions ?? 0} uncertain submissions</div>
       </div>}
       <div className="stats">
         {STAT_CARDS.map((c) => (

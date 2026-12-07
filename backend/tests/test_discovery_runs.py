@@ -90,7 +90,8 @@ async def test_a_portal_that_finds_new_jobs_is_searched_fully(clean_db, profile)
     portal = _NewEachTime()
     o = _orch(portal, profile)
     await o.discover_portal("instahyre")
-    assert len(portal.searched) == 12 and o.stats["unique_listings"] == 24 and o.stats["repeat_sightings"] == 0
+    # The existing compiler expands these inputs to four distinct skill groups across four cities.
+    assert len(portal.searched) == 16 and o.stats["unique_listings"] == 32 and o.stats["repeat_sightings"] == 0
     assert o.stats["searches_skipped_redundant"] == 0
 
 

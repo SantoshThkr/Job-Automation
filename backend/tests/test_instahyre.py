@@ -17,6 +17,14 @@ from tests.helpers import FakeGate, make_ctx
 
 pytestmark = pytest.mark.browser
 
+@pytest.fixture(autouse=True)
+def approve_fixture_resume(profile, site_server):
+    import hashlib
+    profile.workflow.permitted_origins = [site_server]
+    profile.workflow.submission_authorized = True
+    profile.resumes[0].approved_sha256 = hashlib.sha256(profile.resumes[0].absolute_path.read_bytes()).hexdigest()
+
+
 
 @pytest.fixture
 async def engine(site_server, tmp_path):
@@ -73,6 +81,8 @@ async def test_apply_with_modal(ih, engine, profile):
     ctx = make_ctx(engine, profile, job, AgentMode.AUTO)
     res = await ih.apply(job, ctx)
     assert res.outcome == ApplyOutcome.APPLIED, res.message
+    assert ctx.submits == [True]  # modal opener is preparation, final submit is marked exactly once
+    assert any(t == "resume_verified" for t, _ in ctx.events)
     assert await engine.page.evaluate("() => window.ECTC") == "38"
 
 
@@ -121,3 +131,69 @@ async def test_numbered_results_are_collected_before_details_replace_the_page(ih
         found.append(posting.external_id)
         await engine.page.set_content("<h1>Job details</h1>")
     assert found == ["10", "20"]
+
+
+async def test_native_resume_missing_control_holds_before_one_click(ih, engine, profile):
+    job = await _job(ih, "5002")
+    await engine.page.locator('input[type=file]').evaluate_all('(els) => els.forEach(e => e.remove())')
+    await engine.page.evaluate("() => document.body.insertAdjacentHTML('beforeend','<p>resume-frontend.pdf</p>')")
+    ctx = make_ctx(engine, profile, job)
+    res = await ih.apply(job, ctx)
+    assert res.outcome == ApplyOutcome.MANUAL_ACTION_REQUIRED
+    assert 'resume verification' in res.message.lower()
+    assert not ctx.submits and not res.submit_attempted
+
+
+async def test_native_resume_changed_approval_holds(ih, engine, profile):
+    job = await _job(ih, "5002")
+    profile.resumes[0].approved_sha256 = '0' * 64
+    ctx = make_ctx(engine, profile, job)
+    res = await ih.apply(job, ctx)
+    assert res.outcome == ApplyOutcome.MANUAL_ACTION_REQUIRED and not ctx.submits
+
+
+async def test_modal_missing_answer_does_not_mark_submission(ih, engine, profile):
+    job = await _job(ih, "5001")
+    await engine.page.locator('#m').evaluate("e => e.insertAdjacentHTML('afterbegin', '<label for=unknown>Exact professional Rust experience years</label><input id=unknown required>')")
+    ctx = make_ctx(engine, profile, job)
+    res = await ih.apply(job, ctx)
+    assert res.outcome == ApplyOutcome.MANUAL_ACTION_REQUIRED
+    assert not res.submit_attempted and not ctx.submits
+
+
+async def test_actual_radio_values_recover_repeated_question_labels(engine, profile):
+    from app.browser.forms import scan_fields
+    await engine.page.set_content('''<fieldset><legend>Do you have WebSockets experience?</legend>
+      <label>Do you have WebSockets experience?<input type=radio name=ws value=Yes required></label>
+      <label>Do you have WebSockets experience?<input type=radio name=ws value=No required></label></fieldset>''')
+    fields = await scan_fields(engine.page)
+    assert fields[0].option_labels == ['Yes', 'No']
+    await engine.page.locator('input').evaluate_all("es => es.forEach(e => e.removeAttribute('value'))")
+    fields = await scan_fields(engine.page)
+    assert all(not o for o in fields[0].option_labels)  # no invented yes/no from historical malformed labels
+
+
+async def test_naukri_native_selected_bytes_and_missing_control(engine, profile, site_server):
+    from app.portals.naukri import NaukriAdapter
+    from app.portals.types import JobPosting
+    adapter = NaukriAdapter(engine, site_server + '/naukri')
+    job = JobPosting('naukri', '10012000000', site_server + '/naukri/job-10012000000.html', 'Frontend Developer', 'Synthetic')
+    await engine.goto(job.url)
+    ctx = make_ctx(engine, profile, job)
+    assert not await ctx.verify_native_resume(engine.page)
+    await engine.page.locator('input[type=file]').evaluate_all('(es) => es.forEach(e => e.remove())')
+    result = await adapter.apply(job, ctx)
+    assert result.outcome == ApplyOutcome.MANUAL_ACTION_REQUIRED
+    assert not ctx.submits and 'resume verification' in result.message.lower()
+
+
+async def test_naukri_native_verified_file_reaches_simulated_confirmation(engine, profile, site_server):
+    from app.portals.naukri import NaukriAdapter
+    from app.portals.types import JobPosting
+    adapter = NaukriAdapter(engine, site_server + '/naukri')
+    job = JobPosting('naukri','10012000000',site_server+'/naukri/job-10012000000.html','Frontend Developer','Synthetic')
+    await engine.goto(job.url)
+    ctx=make_ctx(engine, profile, job)
+    result=await adapter.apply(job, ctx)
+    assert result.outcome==ApplyOutcome.APPLIED, result.message
+    assert ctx.submits==[True] and any(t=='resume_verified' for t,_ in ctx.events)

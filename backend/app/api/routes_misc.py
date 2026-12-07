@@ -21,7 +21,7 @@ from app.engine.recorder import (add_event, forget_memory, local_day_start_utc, 
                                  update_memory)
 from app.answers.question_bank import normalize_question
 from app.models import (AgentState, AnswerMemory, Application, ApplicationEvent, Decision, Job, JobStatus,
-                        QuestionAnswer)
+                        QuestionAnswer, Run)
 
 router = APIRouter(prefix="/api", tags=["misc"])
 
@@ -60,7 +60,14 @@ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
     manual_skips = count(Job.status == JobStatus.SKIPPED, user_skip)
     date_excluded = count(Job.status == JobStatus.SKIPPED, ~user_skip,
                           Job.match_details["recency_skip"].as_string().is_not(None))
+    latest_run = db.scalar(select(Run).order_by(Run.id.desc()).limit(1))
+    latest_stats = latest_run.stats or {} if latest_run else {}
     return {
+        "latest_run_id": latest_run.id if latest_run else None,
+        "raw_sightings": latest_stats.get("discovered", 0),
+        "unique_jobs": latest_stats.get("unique_listings", 0),
+        "actual_submission_attempts": db.scalar(select(func.count(Application.id)).where(Application.submit_attempted.is_(True))) or 0,
+        "confirmed_submissions": db.scalar(select(func.count(Application.id)).where(Application.confirmed.is_(True))) or 0,
         "jobs_discovered": count(),
         "relevant_jobs": count(Job.decision == Decision.APPLY),
         "matching_review": count(Job.decision == Decision.MANUAL_REVIEW),

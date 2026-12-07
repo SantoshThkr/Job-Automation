@@ -18,3 +18,9 @@ it("shows the actionable readiness hold and keeps safe pre-submission retry", ()
   expect(screen.getByText("resume readiness failure")).toBeTruthy();
   expect(screen.getByRole("button", { name: /^Retry$/ })).toBeTruthy();
 });
+
+it("explains that a manual handoff cannot grant workflow permission", () => {
+  render(<NeedsYouCard item={needsYouItem({ problem: "Platform restriction: no permitted workflow recorded", why: "", questions: [] })} onChange={() => {}} />);
+  expect(screen.getByText(/Manual application handoff/)).toBeTruthy();
+  expect(screen.getByRole("link", { name: /Open/ })).toBeTruthy();
+});

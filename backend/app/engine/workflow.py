@@ -138,7 +138,7 @@ def classify(reason):
         ),
         ("captcha_or_otp", ("captcha", "otp", "security check")),
         ("authentication_required", ("login", "log in", "sign in", "sign-in", "authentication", "session expired")),
-        ("resume_readiness_failure", ("resume readiness", "resume unavailable", "upload", "resume file")),
+        ("resume_readiness_failure", ("resume readiness", "resume verification", "resume unavailable", "upload", "resume file")),
         ("potential_duplicate", ("potential duplicate", "identity review", "requisition")),
         ("fresh_availability", ("availability", "available", "joining date", "interview slot")),
         ("unsupported_numeric_precision", ("exact", "precision", "range", "whole number", "decimal")),

@@ -31,7 +31,7 @@ _NAMED = {
     "GitHub Copilot": r"\bGitHub Copilot\b",
     "SWR": r"\bSWR\b",
     "RTK Query": r"\bRTK Query\b",
-    "Architecture leadership": r"(?:Proven expertise leading system architecture|Demonstrated technical leadership|experience leading and coordinating technical initiatives)",
+    "Architecture leadership": r"(?:Proven expertise leading system architecture|Demonstrated technical leadership|experience leading and coordinating technical initiatives|leading technical direction|track record[^.;]{0,60}architectural ownership)",
     "Model fine-tuning": r"\bfine[- ]tun(?:e|ing)\b",
     "GPU model serving": r"\bvLLM\b|\bKServe\b|NVIDIA Triton",
     "Python asyncio": r"\bPython asyncio\b",
@@ -60,8 +60,8 @@ _NAMED = {
     "Spryker": r"\bSpryker\b",
     "Team leadership": r"(?:previous|prior|proven|experience (?:in|with)).{0,35}(?:team lead|leadership|mentoring)|experience leading (?:technical initiatives|engineering teams)",
 }
-_REQUIRED = r"Technical and Professional Requirements|Technical skillsets|Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking For|What You.?ll Need|Requirements"
-_OPTIONAL = r"Preferred candidate profile|Additional\s*/\s*Good to Have|Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Have|Good[ -]to[ -]Have|Bonus Points(?: If You)?|Desirable Skills|Additional skills preferred"
+_REQUIRED = r"Technical and Professional Requirements|Technical skillsets|Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have (?:Technical )?Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking (?:For|to Hire)|What Should You Bring Along|What You.?ll Need|Requirements"
+_OPTIONAL = r"Preferred candidate profile|Additional\s*/\s*Good to Have|Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Have(?: Skills)?|Good[ -]to[ -]Have(?: Skills)?|Bonus Points(?: If You)?|Desirable Skills|Additional skills preferred"
 _DUTIES = (
     r"Key Responsibilities|Responsibilities|What You.?ll Be Doing|What you will do|Your Impact|Your Role\s*&\s*Impact"
 )
@@ -72,7 +72,7 @@ _OPTIONAL_CUE = re.compile(
     re.IGNORECASE,
 )
 _MUST = re.compile(
-    r"\bmust\b|mandatory|required|minimum|at least|atleast|strong|solid|proficien|expert|hands.on|proven|experience\s+(?:with|in|building|developing)|knowledge\s+of|familiarity\s+with",
+    r"\bmust\b|mandatory|required|minimum|at least|atleast|strong|solid|proficien|expert|hands.on|proven|skilled\s+in|experience\s+(?:with|in|building|developing)|knowledge\s+of|familiarity\s+with",
     re.IGNORECASE,
 )
 _ACTION = re.compile(
@@ -162,6 +162,7 @@ def scoped_description(title, description):
 
 def clauses(text: str):
     # Split inline headings as well as bullet/newline JDs. Do not use the title or portal tags as obligations.
+    text = re.sub(r"(?i)(Required Technical Skills)(?=Backend|Frontend)", r"\1:\n", text or "")
     text = re.sub(r"(?<=[a-z])\.(?=[A-Z][a-z])", ".\n", text or "")
     text = re.sub(r"\s+(?=(?:Technical skillsets|Additional\s*/\s*Good to Have)\s*:)", "\n", text, flags=re.I)
     text = re.sub(
@@ -403,7 +404,7 @@ def experience_requirements(text: str, strength: str):
         before = text[max(0, m.start() - 70) : m.start()]
         if re.search(r"\bage\b|\baged\b", before, re.I) and not re.match(r"\s*(?:of\s+)?(?:work |professional |relevant )?experience", tail, re.I):
             continue
-        if re.search(r"of (?:industry presence|history|excellence)|in business", tail, re.IGNORECASE):
+        if re.search(r"of (?:industry presence|history|excellence)|in business", tail, re.IGNORECASE) or (re.search(r"\bwith (?:over |more than )?$", before, re.I) and re.match(r"\s*of expertise[, ]", tail, re.I) and not re.search(r"candidate|applicant|you|must|required|minimum|looking for|seeking", text, re.I)):
             continue
         if re.search(r"company|founded|established|legacy", before, re.IGNORECASE) and not re.search(
             r"you|candidate|required|experience", text, re.IGNORECASE
@@ -419,7 +420,15 @@ def experience_requirements(text: str, strength: str):
         lower = scope.lower()
         axis = "overall"
         skills = []
-        if re.search(r"(?:ai|machine learning).{0,70}\bor\s+software (?:development|engineering)", lower):
+        if re.match(r"[’'\s]*(?:(?:of|in)\s+)?(?:(?:experience|professional experience)\s+(?:in|with)\s+)?(?:engineering\s*/\s*project management|engineering management|project management|team management)", scope, re.I):
+            axis = "management"
+        elif re.search(r"leadership|as (?:a )?(?:technical |team )?lead", re.split(r",|\bincluding\b", lower, maxsplit=1)[0]):
+            axis = "leadership"
+        elif re.search(r"senior[ -]level", lower):
+            axis = "seniority"
+        elif re.match(r"[’\'\s]*(?:(?:of|in)\s+)?(?:(?:relevant|professional|hands.on)\s+)*(?:experience (?:in|with)\s+)?(?:software (?:engineering|development)|(?:relevant )?technology experience)", scope, re.I):
+            axis = "overall"
+        elif re.search(r"(?:ai|machine learning).{0,70}\bor\s+software (?:development|engineering)", lower):
             axis = "overall"  # explicit alternative; this does not prove AI production ownership
         elif re.search(r"overall|total|professional software", lower):
             axis = "overall"
@@ -459,7 +468,7 @@ def experience_requirements(text: str, strength: str):
         ):
             axis = "ai_ui" if re.search(r"\bUIs?\b|user experience|front", scope, re.IGNORECASE) else "ai"
         elif re.match(
-            r"[’'\s]*(?:of\s+)?(?:(?:relevant|professional|hands.on)\s+)*(?:experience (?:in|with)\s+)?software (?:engineering|development)",
+            r"[’'\s]*(?:(?:of|in)\s+)?(?:(?:relevant|professional|hands.on)\s+)*(?:experience (?:in|with)\s+)?software (?:engineering|development)",
             scope,
             re.IGNORECASE,
         ):
@@ -486,6 +495,7 @@ def experience_requirements(text: str, strength: str):
         hard = (
             strength == "required"
             or bool(m[3])
+            or bool(re.search(r"shipping production|senior.level delivery", scope, re.I))
             or bool(
                 re.search(
                     r"minimum|at least|atleast|must|mandatory|maximum|at most|no more than", before, re.IGNORECASE
@@ -577,10 +587,13 @@ def analyze_requirements(job) -> Requirements:
             # A career-domain alternative is not a cumulative list of mandatory AI/ML skills.
             # Remove only that phrase, preserving explicit requirements before/after it.
             alternative = re.search(
-                r"(?:applied\s+)?\b(?:AI|machine learning).{0,70}\bor\s+software (?:development|engineering)",
+                r"(?:applied\s+)?\b(?:AI|machine learning).{0,70}\bor\s+software (?:development|engineering)|software development\s*[,/]\s*AI\s*/\s*ML(?: related roles)?|software engineering\s*,[^.;]{0,120}\bor\s+data engineering",
                 text, re.I,
             )
             obligation_text = text[:alternative.start()] + text[alternative.end():] if alternative else text
+            # Consuming a service in a frontend is API integration, not implementation tenure on its frameworks.
+            if re.search(r"consum(?:e|ing)|integrat(?:e|ing)", text, re.I) and re.search(r"(?:Python|backend)(?: APIs|[ -]based services| backends?)", text, re.I) and not re.search(r"build|implement|develop|own", text, re.I):
+                obligation_text = re.sub(r"\([^)]*(?:FastAPI|Django)[^)]*\)", "", obligation_text)
             for ob in _obligations(obligation_text, strength):
                 key = (tuple(tuple(p) for p in ob.paths), ob.strength, ob.evidence)
                 if key not in seen:
@@ -595,7 +608,15 @@ def analyze_requirements(job) -> Requirements:
             )
         if re.search(r"bachelor|master|B\.E\.?\b|B\.?Tech|MCA|BCA|degree", text, re.IGNORECASE):
             out.degree_clauses.append((text, strength))
-    if ai:
+    qualification_text = " ".join(text for text, strength, section in parsed_clauses
+                                  if section == "required" or (strength == "required" and
+                                      re.search(r"experience|proficiency|skilled in", text, re.I)))
+    qualification_ai = bool(
+        re.search(r"GenAI|generative AI|agentic AI", qualification_text, re.I)
+        and re.search(r"\bRAG\b|LLM|AI agents?", qualification_text, re.I)
+        and re.search(r"Python|FastAPI", qualification_text, re.I)
+        and not re.search(r"(?:train|pre.train) (?:foundation|large language) models|ML research", job.description, re.I))
+    if ai or qualification_ai:
         out.tracks.append("fullstack_ai")
     if front and back:
         out.tracks.append("fullstack")
@@ -623,7 +644,15 @@ def analyze_requirements(job) -> Requirements:
         and "fullstack" not in out.tracks
     ):
         out.tracks.insert(0, "fullstack")
-    out.non_engineering = bool(_NON_ENGINEERING.search(job.description)) and not (front or back or ai)
+    application_work = re.search(
+        r"(?:build|develop|implement)[^.\n]{0,60}(?:user interface|frontend|web application|REST API|backend service)",
+        job.description, re.I)
+    unrelated = (re.search(r"SEO account|Search Engine Optimization Manager|fashion model|content creator|modeling portfolio",
+                           job.title, re.I) or re.search(r"international BPO|non.calling|back.office|no calling",
+                                                       job.description, re.I)) and not application_work
+    infrastructure = (re.search(r"\b(?:IAM|VPC)\b", job.description, re.I)
+                      and re.search(r"provision|infrastructure|CDK", job.description, re.I) and not application_work)
+    out.non_engineering = bool(unrelated or infrastructure or (_NON_ENGINEERING.search(job.description) and not (front or back or ai)))
     required_core = {s for ob in out.obligations if ob.strength == "required" for s in ob.skills} & CORE_PLATFORMS
     role_platforms = {s[2] for s in skill_spans(job.title)}
     # A core-role mismatch needs a named primary stack, not absence of an arbitrary CV keyword.
@@ -709,7 +738,17 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
         }
 
         def supported(skill, capabilities=capabilities):
-            return skill in mine or any(path <= mine for path in capabilities.get(skill, []))
+            ordinary = skill in mine or any(path <= mine for path in capabilities.get(skill, []))
+            production_required = ob.strength == "required" and re.search(
+                r"(?:sustained|proven|extensive) production experience|experience[^.;]{0,80}in production systems", ob.evidence, re.I)
+            if not ordinary or not production_required:
+                return ordinary
+            from app.candidate import CandidateEvidence
+            candidate = CandidateEvidence(profile)
+            topics = precise_topics(ob.evidence)
+            topic = next((t for t in topics if t.startswith(skill + " ") and t[len(skill)+1:][:1].isdigit()), skill)
+            duration = candidate.duration(topic, scope="production")
+            return candidate.usage(topic, level="production") is True or bool(duration and duration.minimum > 0)
 
         satisfied = any(all(supported(skill) for skill in path) for path in ob.paths)
         check = dict(
@@ -734,7 +773,9 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
             continue
         missing = ob.skills - mine
         text = " / ".join(" + ".join(p) for p in ob.paths)
-        message = f"Required capability not documented: {text} [{ob.evidence}]"
+        production_scope = bool(re.search(
+            r"(?:sustained|proven|extensive) production experience|experience[^.;]{0,80}in production systems", ob.evidence, re.I))
+        message = ("Required production scope not documented: " if production_scope else "Required capability not documented: ") + f"{text} [{ob.evidence}]"
         # A broad stack summary cannot silently override a detailed, explicit alternative.
         choices = [
             choice.skills
@@ -857,7 +898,7 @@ def evaluate_experience(requirements, profile):
                 if re.search(r"production|deployed", req.evidence, re.IGNORECASE)
                 else None
             )
-            if scoped and (key.startswith("skill:") or req.axis in {"ai_ui", "ai"}):
+            if scoped:
                 from app.candidate import CandidateEvidence
 
                 duration = CandidateEvidence(profile).duration(
@@ -865,7 +906,7 @@ def evaluate_experience(requirements, profile):
                     if key.startswith("skill:")
                     else "AI Chat UI"
                     if req.axis == "ai_ui"
-                    else "Generative AI",
+                    else "Generative AI" if req.axis == "ai" else req.axis,
                     scope=scoped,
                 )
                 known = (duration.minimum, duration.maximum, duration.source) if duration else None

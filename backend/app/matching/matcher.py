@@ -12,6 +12,7 @@ from app.ai.job_assistant import AIResponseError, AIUnavailable, JobAssistant
 from app.matching.analyzer import JobInput, analyze_job
 from app.matching.rules import MatchResult, evaluate_rules, preferences_rev
 from app.models import Decision
+from app.matching.revisions import revisions
 from app.profile import Profile
 from app.resumes import rank_resumes
 
@@ -36,6 +37,7 @@ class JobMatcher:
         result = evaluate_rules(self.profile, job, analyze_job(job))
         result.profile_rev = preferences_rev(self.profile)
         self._attach_resume(result, job)
+        result.revisions = revisions(self.profile, job)
         return result
 
     async def evaluate(self, job: JobInput, use_ai: bool | None = None) -> MatchResult:
@@ -54,6 +56,7 @@ class JobMatcher:
             result.ai = {"used": False, "reason": "rules were decisive"}
         result.profile_rev = preferences_rev(self.profile)
         self._attach_resume(result, job)
+        result.revisions = revisions(self.profile, job)
         return result
 
     async def _apply_ai(self, job: JobInput, result: MatchResult) -> None:

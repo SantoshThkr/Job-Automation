@@ -136,6 +136,8 @@ class InstahyreAdapter(PortalAdapter):
         # bounded search batch first, since the consumer navigates to each job as soon as it is yielded.
         from app.portals.discovery import PageProgress
         progress = PageProgress(query)
+        from app.portals.queries import unrelated_occupation
+        useful = 0
         jobs: dict[str, JobPosting] = {}
         await self.engine.goto(self.search_url(query))
         self._check_session()
@@ -154,9 +156,11 @@ class InstahyreAdapter(PortalAdapter):
                     query.repeat_sightings += 1
                     continue
                 jobs[job.external_id] = job
-                if len(jobs) >= query.max_jobs:
+                useful += int(not unrelated_occupation(job.title))
+                query.extra.setdefault("metrics", {}).update(useful_cards=useful, excluded_occupation_cards=len(jobs)-useful)
+                if useful >= query.max_jobs or len(jobs) >= query.max_jobs * 3:
                     break
-            if not progress.page(jobs) or len(jobs) >= query.max_jobs or page_no >= query.max_pages:
+            if not progress.page(jobs) or useful >= query.max_jobs or len(jobs) >= query.max_jobs * 3 or page_no >= query.max_pages:
                 break
             pager = self.engine.page.locator('li[ng-click*="nthPage"]').filter(has_text=re.compile(rf"^\s*{page_no + 1}\s*$"))
             if not await pager.count():
@@ -245,8 +249,22 @@ class InstahyreAdapter(PortalAdapter):
             return ApplyResult(ApplyOutcome.APPLIED if text else ApplyOutcome.MANUAL_ACTION_REQUIRED,
                                "Submitted by you", confirmation_text=text, submit_attempted=True,
                                verification="confirmed" if text else "uncertain", evidence=["portal_status: " + text] if text else [])
+        # Only an explicit, existing dialog relationship establishes a preparation-only opener.
+        # Unknown one-click controls retain the irreversible-click guard.
+        opens_modal = await btn.evaluate("""e => {
+            const target = e.getAttribute('aria-controls') || (e.getAttribute('data-target') || '').replace(/^#/, '');
+            const modal = target && document.getElementById(target);
+            return !!(modal && (e.getAttribute('aria-haspopup') === 'dialog' || e.getAttribute('data-toggle') === 'modal'));
+        }""")
+        self._native_attempted = False
+        if not opens_modal:
+            resume_hold = await ctx.verify_native_resume(page)
+            if resume_hold:
+                return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, resume_hold)
         self._before = await page_state(page)  # text already on the page never confirms
-        await ctx.mark_submit_attempt()
+        if not opens_modal:
+            await ctx.mark_submit_attempt()
+            self._native_attempted = True
         await self.engine.click(btn)
         for _ in range(3):
             key, _el = await self.engine.wait_for_any({"success": SUCCESS, "modal": MODAL, "applied": APPLIED_STATE},
@@ -265,14 +283,18 @@ class InstahyreAdapter(PortalAdapter):
                 continue
             break
         return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED,
-                           "Submitted - confirmation not verified: clicked Apply, Instahyre showed neither its success "
-                           "message nor the 'Applied' state", submit_attempted=True, verification="uncertain",
+                           "Application stopped - confirmation not verified: clicked Apply, Instahyre showed neither its success "
+                           "message nor the 'Applied' state", submit_attempted=self._native_attempted, verification="uncertain" if self._native_attempted else "",
                            evidence=["apply_clicked"], screenshot=await self.engine.screenshot("instahyre-unconfirmed"))
 
     async def _complete_modal(self, page: Page, ctx: ApplyContext) -> ApplyResult | None:
         modal = await self.engine.find(MODAL, timeout_ms=2000)
         if modal is None:
             return None
+        if self._native_attempted:
+            return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED,
+                               "Prior Apply click may have submitted; verify before any further submission",
+                               submit_attempted=True, verification="uncertain")
         filler = ctx.form_filler()
         report = await filler.fill(modal)
         unresolved = summarize_unresolved(report)
@@ -284,17 +306,29 @@ class InstahyreAdapter(PortalAdapter):
                                    confirmation_text=await self._success(page), submit_attempted=True,
                                    verification="confirmed", evidence=["portal_status: applied after manual completion"])
             if out.skipped_by_you:
-                return ApplyResult(ApplyOutcome.REJECTED, "You chose to skip this application", submit_attempted=True)
+                return ApplyResult(ApplyOutcome.REJECTED, "You chose to skip this application", submit_attempted=False)
             if not out.answered or out.still_missing:
                 missing = out.still_missing or unresolved
                 return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED,
                                    "Instahyre questions need your answers: " + "; ".join(missing[:4]),
-                                   submit_attempted=True, unresolved=missing)
+                                   submit_attempted=False, unresolved=missing)
         confirm = await self.engine.find(MODAL_CONFIRM, root=modal, timeout_ms=2000)
         if confirm is None:
             return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, "Could not find the confirm button",
-                               submit_attempted=True)
+                               submit_attempted=False)
+        # Re-extract and validate required fields after the user/filler changed the modal.
+        fresh = await filler.fill(modal)
+        missing = summarize_unresolved(fresh)
+        resume_hold = await ctx.verify_native_resume(page, modal)
+        if resume_hold:
+            return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, resume_hold)
+        decision = await ctx.decide_submit(page, unresolved=missing, summary="Submit completed Instahyre application",
+                                           detect_submitted=lambda: self._success(page))
+        if decision != SubmitDecision.SUBMIT:
+            return ApplyResult(ApplyOutcome.DRY_RUN if decision == SubmitDecision.DRY_RUN else ApplyOutcome.MANUAL_ACTION_REQUIRED,
+                               "Final application validation requires review", unresolved=missing)
         await ctx.mark_submit_attempt()
+        self._native_attempted = True
         await self.engine.click(confirm)
         await page.wait_for_timeout(500)
         errors = await collect_errors(modal) if await modal.is_visible() else []

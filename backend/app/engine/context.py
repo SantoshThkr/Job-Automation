@@ -4,13 +4,14 @@ implements Dry Run / Review / Auto Apply semantics in one place."""
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-from playwright.async_api import Page
+from playwright.async_api import Page, Error as PlaywrightError
 
 from app.answers.answerer import Answerer
 from app.answers.question_bank import Answer, QuestionContext
@@ -95,6 +96,49 @@ class ApplyContext:
     def form_filler(self) -> FormFiller:
         return FormFiller(self.engine, self.answerer, resume_path=self.resume_path, job=self.job.to_job_input(),
                           portal=self.job.portal, on_answer=self._on_answer, on_result=self._on_result)
+
+    async def verify_native_resume(self, page, root=None) -> str:
+        try:
+            return await self._verify_native_resume(page, root)
+        except (OSError, PlaywrightError):
+            return "Manual resume verification required: document or native file control could not be verified"
+
+    async def _verify_native_resume(self, page, root=None) -> str:
+        """Bind the selected approved bytes to an actual resume file control, or explicitly hold.
+
+        A stored filename, default portal resume, or upload toast is not document identity.
+        """
+        import hashlib
+        if not self.resume_path:
+            return "Manual resume verification required: no selected approved resume"
+        selected = self.resume_path.resolve()
+        approved = next((r for r in self.profile.resumes if r.absolute_path.resolve() == selected), None)
+        if not approved or not approved.approved_sha256 or not selected.is_file():
+            return "Manual resume verification required: selected document is not approved"
+        expected = approved.approved_sha256.lower()
+        if hashlib.sha256(selected.read_bytes()).hexdigest() != expected:
+            return "Manual resume verification required: selected document bytes differ from approval"
+        controls = (root or page).locator('input[type="file"]')
+        candidates = []
+        for i in range(await controls.count()):
+            control = controls.nth(i)
+            identity = await control.evaluate("e => [e.name,e.id,e.accept,e.getAttribute('aria-label'),...Array.from(e.labels||[]).map(x=>x.textContent)].join(' ')")
+            if re.search(r"resume|résumé|curriculum|\bcv\b", identity, re.I):
+                candidates.append(control)
+        if len(candidates) != 1:
+            return "Manual resume verification required: no unambiguous supported resume file control"
+        control = candidates[0]
+        await control.set_input_files(str(selected))
+        actual = await control.evaluate("""async e => {
+            if (!e.files || e.files.length !== 1) return '';
+            const bytes = await e.files[0].arrayBuffer();
+            const hash = await crypto.subtle.digest('SHA-256', bytes);
+            return Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,'0')).join('');
+        }""")
+        if actual != expected:
+            return "Manual resume verification required: browser file bytes do not match selected approved resume"
+        await self.event("resume_verified", "Selected approved resume bound to native file control", sha256=expected)
+        return ""
 
     async def _on_result(self, item) -> None:
         """After a field was answered, filled and checked: one readable entry in the activity log."""

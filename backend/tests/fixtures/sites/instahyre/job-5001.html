@@ -4,8 +4,8 @@
 <div class="job-locations">Bangalore</div><div class="job-experience">4 - 8 years</div>
 <div class="job-skills"><span class="skill">React</span><span class="skill">TypeScript</span></div>
 <div class="job-description"><p>We are hiring a frontend engineer.</p><p><b>Requirements:</b></p><ul><li>5+ years of experience with React, TypeScript, JavaScript</li><li>HTML, CSS, Redux, Jest</li></ul></div>
-<button class="apply-btn" id="interested-btn" onclick="document.getElementById('m').classList.add('in'); document.getElementById('m').style.display='block'">Apply</button>
-<div class="modal apply-modal" id="m" role="dialog" style="display:none"><h4>Apply to Nova Payments</h4>
+<button class="apply-btn" id="interested-btn" aria-haspopup="dialog" aria-controls="m" onclick="document.getElementById('m').classList.add('in'); document.getElementById('m').style.display='block'">Apply</button>
+<div class="modal apply-modal" id="m" role="dialog" style="display:none"><h4>Apply to Nova Payments</h4><label for="resume">Resume</label><input type="file" id="resume" name="resume" accept=".pdf">
  <div class="form-group"><label for="ectc">Expected CTC (in lakhs) *</label><input id="ectc" required></div>
  <div class="form-group"><label for="msg">Message to the recruiter</label><textarea id="msg"></textarea></div>
  <div class="error-message" id="err" style="display:none">Expected CTC is required</div>

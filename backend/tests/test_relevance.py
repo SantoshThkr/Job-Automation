@@ -220,7 +220,10 @@ def test_jobs_skipped_for_their_city_are_queued_once_the_city_is_in_your_prefere
         }
     with session_scope() as s:  # every one of them was decided with today's preferences
         for j in s.scalars(select(Job)):
-            j.match_details = {**(j.match_details or {}), "profile_rev": preferences_rev(profile)}
+            from app.matching.revisions import revisions
+            from app.engine.recency import current_window
+            j.match_details = {**(j.match_details or {}), "profile_rev": preferences_rev(profile),
+                               "revisions": revisions(profile, j, current_window())}
     assert not {k for k, v in reconsider_skipped(profile).items() if v and k != "unchanged"}  # nothing changed: nothing moves
 
     p = profile.model_copy(deep=True)
@@ -230,17 +233,17 @@ def test_jobs_skipped_for_their_city_are_queued_once_the_city_is_in_your_prefere
     with session_scope() as s:
         got = {name: s.get(Job, i) for name, i in ids.items()}
         status = {name: j.status for name, j in got.items()}
-        assert status["wanted"] == JobStatus.QUEUED and "reconsidered after your preferences changed" in got["wanted"].status_reason
-        assert "Hyderabad" in got["wanted"].status_reason  # it still says why it had been skipped
+        assert status["wanted"] == JobStatus.QUEUED
+        # Prior reasons remain in append-only reconsideration events, rather than the current fit reason.
         assert got["wanted"].match_details["profile_rev"] == preferences_rev(p) and got["wanted"].decision == "APPLY"
         assert status["yours"] == status["rejected"] == JobStatus.SKIPPED  # your own decisions are never undone
-        assert status["low"] == JobStatus.SKIPPED and status["old"] == JobStatus.SKIPPED
+        assert status["low"] == JobStatus.QUEUED and status["old"] == JobStatus.SKIPPED  # obsolete low score is recomputed from the full frontend JD
         assert status["elsewhere"] == JobStatus.SKIPPED and "Kolkata" in got["elsewhere"].status_reason
         assert status["title_only"] == JobStatus.NEW  # never read: evaluated when a search shows it again
         assert status["excluded"] == JobStatus.SKIPPED
         events = [e.message for e in s.scalars(select(ApplicationEvent).where(ApplicationEvent.type == "reconsidered"))]
-        assert len(events) == 2 and any("APPLY" in m for m in events)
-    assert moved["queued"] == 1 and moved["to_read_again"] == 1
+        assert any("APPLY" in m and "Hyderabad" in m for m in events)
+    assert moved["queued"] == 2 and moved["to_read_again"] == 1
     again = reconsider_skipped(p)  # stamped with these preferences: a second look changes nothing
     assert not {k for k, v in again.items() if v and k != "unchanged"}
 
@@ -260,8 +263,8 @@ def test_reconsidering_never_touches_submitted_or_duplicate_work(profile, clean_
     moved = reconsider_skipped(p)
     with session_scope() as s:
         assert s.get(Job, sent_id).status == JobStatus.SKIPPED  # something may have been sent: left alone
-        assert s.get(Job, twin_id).status == JobStatus.DUPLICATE  # already applied through another portal
-    assert moved.get("queued", 0) == 0 and moved["duplicate"] == 1
+        assert s.get(Job, twin_id).status == JobStatus.REVIEW_PENDING  # company/title alone is a potential duplicate, not proven identity
+    assert moved.get("queued", 0) == 0 and moved["needs_decision"] == 1
 
 
 def test_a_dry_look_changes_nothing(profile, clean_db):

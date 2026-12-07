@@ -47,6 +47,7 @@ class MatchResult:
     ai: dict[str, Any] | None = None
     resume_id: str | None = None
     resume_comparison: list[dict] = field(default_factory=list)
+    revisions: dict = field(default_factory=dict)
     profile_rev: str = ""  # the preferences this decision was made with (see preferences_rev)
     ai_focus: bool = False  # frontend + AI (LLM / RAG / agents) role
     resume_category: str = "frontend"  # frontend | fullstack | ai: which resume flavour fits

@@ -25,8 +25,9 @@ export default function SettingsPage() {
       </div>
 
       {profile.data && (
-        <div className={`alert ${profile.data.ready_for_submission ? "info" : "warn"}`}>
-          <div className="title">{profile.data.ready_for_submission ? "Profile ready for real submissions" : "Profile needs attention before real submissions"}</div>
+        <div className={`alert ${(profile.data.profile_ready ?? profile.data.ready_for_submission) ? "info" : "warn"}`}>
+          <div className="title">{(profile.data.profile_ready ?? profile.data.ready_for_submission) ? "Candidate profile ready" : "Candidate profile needs attention"}</div>
+          <p>Submission authorization: {profile.data.submission_authorized ? "recorded" : "not granted"}. Permitted workflow: {profile.data.permitted_workflow_configured ? "configured; origin checks still apply" : "not configured"}.</p>
           {profile.data.load_error && <p className="lvl-error">{profile.data.load_error}</p>}
           <ul className="list small">
             {profile.data.issues.map((i) => (
@@ -40,6 +41,12 @@ export default function SettingsPage() {
 
       <div className="grid grid-2">
         <div>
+          {p && <div className="card small"><h2>Employment and compensation</h2>
+            <p>Current engagement: {profile.data?.candidate_display?.engagement ?? "unknown"} · {p.professional.current_company || "company unknown"}.</p>
+            <p>Last permanent employer: {p.professional.last_employer || "unknown"}. Last permanent working day: {p.professional.last_working_day || "unknown"}.</p>
+            <p>Last drawn CTC: {profile.data?.candidate_display?.last_drawn_ctc?.value ?? p.professional.last_drawn_ctc_lpa ?? "unknown"} LPA. Current engagement income: {profile.data?.candidate_display?.current_income?.value ?? "unknown"}.</p>
+            <p>Expected CTC: {profile.data?.candidate_display?.expected_ctc?.minimum ?? "unknown"}–{profile.data?.candidate_display?.expected_ctc?.maximum ?? "unknown"} {profile.data?.candidate_display?.expected_ctc?.unit ?? ""}{p.professional.salary_negotiable ? ", negotiable" : ""}.</p>
+          </div>}
           {p && <SearchSettings p={p} onSaved={profile.refresh} />}
           {p && <MatchingSettings p={p} onSaved={profile.refresh} />}
         </div>

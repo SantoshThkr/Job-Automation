@@ -9,7 +9,7 @@ import { captureConsoleErrors, keyWarnings } from "./helpers";
 const api = vi.hoisted(() => ({ updateMemory: vi.fn(), deleteMemory: vi.fn() }));
 vi.mock("@/lib/api", () => ({ api }));
 
-import { SavedAnswers, scopeLabel } from "@/components/SavedAnswers";
+import { SavedAnswers, scopeLabel, answerStatus } from "@/components/SavedAnswers";
 
 const item = (over: Partial<MemoryItem> = {}): MemoryItem => ({
   id: 1, question: "What is your date of birth?", answer: "1 January 1990", times_used: 2,
@@ -41,7 +41,7 @@ describe("where a saved answer is reused", () => {
       item({ id: 3, scope: "job", company: "acme labs", job: "frontend engineer", answer: "3 March 1990" }),
     ]} />);
     expect(screen.getAllByText("What is your date of birth?")).toHaveLength(3);
-    expect(screen.getByText(/reused only for acme labs/)).toBeTruthy();
+    expect(screen.getByText(/reusable only for acme labs/)).toBeTruthy();
     expect(keyWarnings(errors)).toEqual([]);
   });
 });
@@ -79,5 +79,18 @@ describe("correcting a saved answer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.getByText(/answer is required/)).toBeTruthy());
     expect(onChange).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("validated reuse status", () => {
+  it("preserves quarantined historical evidence without promising reuse", () => {
+    render(<SavedAnswers items={[item({ status: "quarantined", reuse_eligible: false, quarantine_reason: "Question repeated as answer" })]} onChange={() => {}} />);
+    expect(screen.getByText(/quarantined.*not reusable/)).toBeTruthy();
+    expect(screen.getByText(/Question repeated as answer/)).toBeTruthy();
+  });
+  it("labels expired answers even when the stored status is active", () => {
+    expect(answerStatus(item({ status: "active", expires_at: "2000-01-01T00:00:00" }))).toBe("expired");
+    expect(answerStatus(item({ status: "quarantined", expires_at: "2000-01-01T00:00:00" }))).toBe("quarantined");
   });
 });

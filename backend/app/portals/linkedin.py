@@ -229,7 +229,9 @@ class LinkedInAdapter(PortalAdapter):
         from app.portals.discovery import PageProgress
         progress = PageProgress(query)
         seen: set[str] = set()
+        from app.portals.queries import unrelated_occupation
         yielded = 0
+        useful = 0
         for page_no in range(1, max(1, query.max_pages) + 1):
             await self.engine.goto(self.search_url(query, page_no))
             self._check_session()
@@ -272,8 +274,10 @@ class LinkedInAdapter(PortalAdapter):
                 seen.add(job.external_id)
                 new += 1
                 yielded += 1
+                useful += int(not unrelated_occupation(job.title))
+                query.extra.setdefault("metrics", {}).update(useful_cards=useful, excluded_occupation_cards=yielded-useful)
                 yield job
-                if yielded >= query.max_jobs:
+                if useful >= query.max_jobs or yielded >= query.max_jobs * 3:
                     query.extra.setdefault("metrics",{}).update(pages=page_no,unique_cards=yielded,termination="job_budget")
                     return
             if not progress.page(seen):

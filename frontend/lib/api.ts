@@ -257,6 +257,10 @@ export interface ProfileResponse {
   path: string;
   profile: Record<string, any>;
   issues: ProfileIssue[];
+  profile_ready?: boolean;
+  submission_authorized?: boolean;
+  permitted_workflow_configured?: boolean;
+  candidate_display?: Record<string, any>;
   ready_for_submission: boolean;
   load_error: string;
 }
@@ -330,6 +334,11 @@ export interface MemoryItem {
   question: string;
   answer: string;
   times_used: number;
+  status?: string;
+  reuse_eligible?: boolean;
+  quarantine_reason?: string;
+  expires_at?: string | null;
+  fact_kind?: string;
   updated_at: string;
   scope?: string;
   company?: string;

@@ -35,11 +35,24 @@ def get_profile() -> dict[str, Any]:
     store = get_profile_store()
     profile = store.load()
     issues = validate_profile(profile)
+    from app.candidate import CandidateEvidence
+    evidence = CandidateEvidence(profile)
+    def fact(key):
+        f = evidence.fact(key)
+        return f.model_dump() if f else None
+    profile_ready = not any(i.severity == "error" for i in issues)
     return {
+        "profile_ready": profile_ready,
+        "submission_authorized": profile.workflow.submission_authorized,
+        "permitted_workflow_configured": bool(profile.workflow.permitted_origins),
+        "candidate_display": {"engagement": evidence.engagement(),
+            "last_drawn_ctc": fact("employment.last_drawn_ctc"),
+            "expected_ctc": fact("preference.expected_ctc"),
+            "current_income": fact("employment.current_income")},
         "path": display_path(store.path),
         "profile": profile.model_dump(),
         "issues": [i.model_dump() for i in issues],
-        "ready_for_submission": not any(i.severity == "error" for i in issues),
+        "ready_for_submission": profile_ready and profile.workflow.submission_authorized and bool(profile.workflow.permitted_origins),
         "load_error": store.last_error,
     }
 

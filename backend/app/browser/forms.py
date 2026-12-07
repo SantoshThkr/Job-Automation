@@ -179,6 +179,7 @@ _SCAN_JS = r"""
           }
         }
         // an explicit value="..." can stand in for a missing label; the DOM default ("on") says nothing
+        if (optLabel.trim() === g.label.trim()) optLabel = '';
         const rawValue = el.getAttribute('value');
         optLabel = optLabel || (rawValue && rawValue !== 'on' ? rawValue : '');
         g.options.push({ label: optLabel, id: tag(el), checked: !!el.checked });

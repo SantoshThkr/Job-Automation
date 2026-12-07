@@ -39,7 +39,7 @@ def paths_for_chain(
         if t == "," and same_family and has_or
         else "and"
         if t in {",", "&", "+"}
-        else "or"
+        else "choice"
         if t in {"/", "and/or"}
         else t.lower()
         for t in tokens
@@ -62,6 +62,7 @@ def paths_for_chain(
         tokens[0] == "(" and tokens[-1] == ")" and tokens.count("(") == 1 and tokens.count(")") == 1
     )
     precedence = {"or": 1, "and": 2} if explicit or paired or standard_precedence else {"and": 1, "or": 2}
+    precedence["choice"] = 3  # local slash choices bind inside conjunctions, including explicit stack lists
     values = []
     operators = []
 
@@ -69,9 +70,9 @@ def paths_for_chain(
         op = operators.pop()
         right = values.pop()
         left = values.pop()
-        if (len(left) + len(right) if op == "or" else len(left) * len(right)) > MAX_PATHS:
+        if (len(left) + len(right) if op in {"or", "choice"} else len(left) * len(right)) > MAX_PATHS:
             raise OverflowError("too many alternative paths")
-        values.append(left + right if op == "or" else [list(dict.fromkeys(a + b)) for a, b in product(left, right)])
+        values.append(left + right if op in {"or", "choice"} else [list(dict.fromkeys(a + b)) for a, b in product(left, right)])
 
     try:
         for t in tokens:

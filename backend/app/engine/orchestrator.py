@@ -55,6 +55,8 @@ from app.engine.recorder import (
 )
 from app.matching.analyzer import classify_title
 from app.matching.matcher import JobMatcher
+from app.matching.revisions import valid as matching_cache_valid, revisions as matching_revisions
+from app.engine.reconsider import safe_to_reconsider, refresh_match
 from app.matching.posting import Window, listing_closed, posted_of, verdict, window_to_dict
 from app.matching.reasons import code_of
 from app.matching.rules import decision_reason, title_prescreen
@@ -167,6 +169,9 @@ class Orchestrator:
         self.only_jobs: set[int] | None = None
         self.max_searches: int | None = None
         self.search_only = False  # find and evaluate only: the queue is left as it is (for reviewing a portal's yield)
+        self._discovery_plans = {}
+        self._discovery_offsets = {}
+        self._discovery_done = set()
         self.seen_this_run: set[tuple[str, str]] = set()  # (portal, listing id): unique listings of this run
         self.window: Window = Window()  # job recency, read from the dashboard's choice at the start of every run
         self._counted_answers: set[int] = set()
@@ -244,11 +249,11 @@ class Orchestrator:
         self._event(None, "run_started", f"Run #{self.run_id} started ({self.mode.value}; portals: {', '.join(portals)})")
         status, error = "COMPLETED", ""
         try:
-            if not self.search_only:
-                self.recover_interrupted()
             from app.engine.recency import current_window
 
             self.window = current_window()
+            if not self.search_only:
+                self.recover_interrupted()
             self._event(None, "recency", f"Job recency for this run: {self.window.label()} (chosen in the dashboard; "
                                          "older postings are not applied to)")
             if self.only_jobs is None and not self.search_only:
@@ -270,17 +275,22 @@ class Orchestrator:
             if self.only_jobs is not None:
                 self._event(None, "limit", "This run was limited to the chosen job(s): no search")
                 portals = []
-            for portal in portals:
-                await self.control.checkpoint()
-                if await self._memory_blocked():
-                    self._event(None, "limit", f"{portal}: no new search - the run stopped for lack of memory")
-                    continue
-                if self.portal_stats[portal]["confirmed"] >= 10:
-                    continue
-                if self.max_applications and self._limits_reached():
-                    self._event(None, "limit", f"{portal}: application cap of this run reached - no new search")
-                    continue
-                await self._portal_pass(portal)
+            # Small round-robin batches prevent one slow portal monopolizing the run.
+            # Plans/cursors and cumulative unique limits survive each batch; browser concurrency stays one.
+            self._discovery_plans = {}
+            self._discovery_offsets = {}
+            self._discovery_done = set()
+            budget = min(self.profile.search.max_queries_per_portal,
+                         self.max_searches if self.max_searches is not None else self.profile.search.max_queries_per_portal)
+            for _round in range((budget + 2) // 3):
+                for portal in portals:
+                    await self.control.checkpoint()
+                    if portal in self._discovery_done or self.portal_stats[portal]["confirmed"] >= 10:
+                        continue
+                    if await self._memory_blocked() or (self.max_applications and self._limits_reached()):
+                        self._discovery_done.add(portal)
+                        continue
+                    await self._portal_pass(portal, search_budget=3)
         except StopRequested:
             status = "STOPPED"
             self._event(None, "run_stopped", "Run stopped by you")
@@ -462,21 +472,23 @@ class Orchestrator:
                         "cover note, 'why us'), unusually worded questions and pages the rules do not recognise will "
                         "be left for you in this run.", level="warning")
 
-    async def _portal_pass(self, portal: str, attempt: int = 0) -> None:
+    async def _portal_pass(self, portal: str, attempt: int = 0, search_budget: int | None = None) -> None:
         """Discover + evaluate everything on one portal, then apply to its relevant jobs, best first."""
         try:
-            await self.discover_portal(portal)
+            await self.discover_portal(portal, search_budget=search_budget)
             if not self.search_only:
                 await self.process_queue([portal])
         except LoginRequired as exc:
+            self._discovery_done.add(portal)
             self.stats["login_required"] += 1
             self._event(None, "login_required", f"{portal}: {exc.reason} - skipped this portal", level="warning")
         except (StopRequested, asyncio.CancelledError):
             raise
         except Exception as exc:  # a broken portal must not stop the other portals
             if is_network_error(exc) and attempt == 0 and await self._wait_for_network():
-                await self._portal_pass(portal, attempt + 1)
+                await self._portal_pass(portal, attempt + 1, search_budget=search_budget)
                 return
+            self._discovery_done.add(portal)
             log.exception("Portal %s failed", portal)
             self.stats["portal_errors"] += 1
             shot = await self._safe_capture(f"portal-{portal}")
@@ -511,8 +523,12 @@ class Orchestrator:
                     hold(s, job, "Retryable failure: interrupted preparation reached the retry limit; review before restart",
                          run_id=self.run_id)
                 else:
-                    set_status(s, job, JobStatus.QUEUED, "Re-queued after an interrupted run")
-                    add_event(s, job.id, "recovered", "Re-queued after an interrupted run", run_id=self.run_id)
+                    if (job.description or "").strip():
+                        job.status = JobStatus.NEW  # same transaction; refresh before publishing any queue state
+                        refresh_match(s, job, self.profile, self.window, run_id=self.run_id)
+                    else:
+                        set_status(s, job, JobStatus.NEW, "Full JD required after interrupted preparation")
+                    add_event(s, job.id, "recovered", f"Recovered interrupted preparation: {job.status}", run_id=self.run_id)
                 self.stats["recovered"] += 1
 
     # --------------------------------------------------------------- queue
@@ -524,6 +540,13 @@ class Orchestrator:
             queued = s.scalars(select(Job).where(Job.status == JobStatus.QUEUED, Job.portal.in_(portals))).all()
             if self.only_jobs is not None:
                 queued = [j for j in queued if j.id in self.only_jobs]
+            for job in queued:
+                if safe_to_reconsider(job) and not matching_cache_valid(self.profile, job, self.window):
+                    if (job.description or "").strip():
+                        refresh_match(s, job, self.profile, self.window, run_id=self.run_id)
+                    else:
+                        set_status(s, job, JobStatus.NEW, "Full JD required before queue eligibility")
+            queued = [j for j in queued if j.status == JobStatus.QUEUED]
             queued = sorted(queued, key=lambda j: (-(j.match_score or 0), j.updated_at or utcnow()))
             items = [(j.id, j.portal, _posting_from_job(j)) for j in queued]
         if not items:
@@ -632,7 +655,7 @@ class Orchestrator:
                 await self._sleep(random.uniform(min(delay), max(delay)))
 
     # ----------------------------------------------------------- discovery
-    async def discover_portal(self, portal: str) -> None:
+    async def discover_portal(self, portal: str, search_budget: int | None = None) -> None:
         from app.portals.queries import plan_searches,compile_queries
         from app.portals.discovery import query_history
         adapter = self._adapter(portal)
@@ -651,6 +674,12 @@ class Orchestrator:
         with session_scope() as s:
             history = query_history(s, portal)
         plan = plan_searches(portal, search.queries, search.locations, history=history, budget=budget, seed=self.run_id or 0)
+        if search_budget is not None:
+            plans = self._discovery_plans
+            plan = plans.setdefault(portal, plan)
+            offset = self._discovery_offsets.get(portal, 0)
+            full_length = len(plan)
+            plan = plan[offset:offset + search_budget]
         combinations = len(compile_queries(portal,search.queries))*len(set(search.locations or ['']))
         completed = 0
         termination = "query_budget" if len(plan)<combinations else "plan_complete"
@@ -665,6 +694,8 @@ class Orchestrator:
                 termination = "resource_guard"
                 self._event(None, "limit", f"{adapter.display_name}: search stopped - the Mac is out of memory")
                 break
+            if search_budget is not None:
+                self._discovery_offsets[portal] = self._discovery_offsets.get(portal, 0) + 1
             keywords = spec.keywords
             completed += 1
             years = overall.minimum if overall and overall.exact and search.use_experience_filter and re.search(r"\b(?:senior|staff|principal|lead)\b", keywords, re.I) else None
@@ -733,6 +764,11 @@ class Orchestrator:
                 if self.portal_stats[portal]["confirmed"]>=10 or self._limits_reached() or portal in self.logged_out:return
         if self.portal_stats[portal]["unique"]>=search.max_unique_jobs_per_portal:
             termination="unique_budget"
+        if search_budget is not None:
+            if self._discovery_offsets.get(portal, 0) >= full_length or termination in {"unique_budget", "resource_guard"}:
+                self._discovery_done.add(portal)
+            else:
+                termination = "fair_batch_yield"
         with session_scope() as s:
             add_event(s,None,"search_plan_done",f"{adapter.display_name}: {completed} searches; {termination}; no portal-exhaustion claim",run_id=self.run_id,
                       data={"portal":portal,"completed":completed,"planned":len(plan),"available_combinations":combinations,"termination":termination})
@@ -796,7 +832,7 @@ class Orchestrator:
             if created:
                 self.stats["new_jobs"] += 1
             badge_updates_queue = posting.already_applied and job.status == JobStatus.QUEUED and not _unfinished_elsewhere(job)
-            if not created and job.status in _HANDLED and not badge_updates_queue and not _worth_another_look(job):
+            if not created and job.status in _HANDLED and not badge_updates_queue and not _worth_another_look(job) and not (safe_to_reconsider(job) and not matching_cache_valid(self.profile, job, self.window)):
                 self.stats["seen_before"] += 1
                 return
             if not created and job.status in _HANDLED and not badge_updates_queue:
@@ -893,6 +929,13 @@ class Orchestrator:
             job = s.get(Job, job_id)
             assert job is not None
             detail = result.to_dict()
+            detail["decision"] = decision.value
+            if decision.value != result.decision:
+                detail["flags"] = [*detail.get("flags", []), why]
+                detail["resume_id"] = None
+                detail["resume_adequacy"] = {**detail.get("resume_adequacy", {}), "candidate_eligibility": decision.value,
+                    "application_ready": False, "readiness_status": "ELIGIBILITY_REVIEW"}
+            detail["revisions"] = matching_revisions(self.profile, job, checked_window)
             from app.portals.discovery import complete_description
             detail["discovery_identity"] = {"potential_duplicate_job_id":potential_duplicate,"cached_details":bool(posting.extra.get("cached_details")),"requisition_id":posting.extra.get("requisition_id"),"complete_description":bool(posting.details_loaded) and complete_description(posting.description)}
             save_match(s, job, detail)

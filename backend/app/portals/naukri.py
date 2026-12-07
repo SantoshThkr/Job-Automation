@@ -171,7 +171,9 @@ class NaukriAdapter(PortalAdapter):
         from app.portals.discovery import PageProgress
         progress = PageProgress(query)
         seen: set[str] = set()
+        from app.portals.queries import unrelated_occupation
         yielded = 0
+        useful = 0
         for page_no in range(1, max(1, query.max_pages) + 1):
             await self.engine.goto(self.search_url(query, page_no))
             await self._check_session()
@@ -196,8 +198,10 @@ class NaukriAdapter(PortalAdapter):
                 seen.add(job.external_id)
                 new += 1
                 yielded += 1
+                useful += int(not unrelated_occupation(job.title))
+                query.extra.setdefault("metrics", {}).update(useful_cards=useful, excluded_occupation_cards=yielded-useful)
                 yield job
-                if yielded >= query.max_jobs:
+                if useful >= query.max_jobs or yielded >= query.max_jobs * 3:
                     query.extra.setdefault("metrics",{}).update(pages=page_no,unique_cards=yielded,termination="job_budget")
                     return
             if not progress.page(seen):
@@ -315,6 +319,9 @@ class NaukriAdapter(PortalAdapter):
                                "Submitted by you in the browser", confirmation_text=text, submit_attempted=True,
                                    verification="confirmed", evidence=["portal_status: " + text])
 
+        resume_hold = await ctx.verify_native_resume(page)
+        if resume_hold:
+            return ApplyResult(ApplyOutcome.MANUAL_ACTION_REQUIRED, resume_hold)
         await self.engine.wait_for_load("load", timeout=10_000, page=page)  # a click before the page is interactive is lost
         self._before = await page_state(page)  # what the page already said (job description...) never confirms
         await ctx.mark_submit_attempt()

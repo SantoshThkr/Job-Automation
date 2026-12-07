@@ -57,6 +57,7 @@ export function NeedsYouCard({ item, onChange }: { item: NeedsYouItem; onChange:
 
   return (
     <div className="card needs-you">
+      {/platform restriction|submission authorization/i.test(item.problem + " " + item.why) && <p className="alert warn small">Manual application handoff: open the job and review the selected resume and answers yourself. Retry cannot grant platform permission or submission authorization.</p>}
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
         <div>
           <div className="row">
