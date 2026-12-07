@@ -9,8 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import calendar
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -46,6 +47,13 @@ _ALIASES = {
     "push notifications": "Push Notifications",
     "claude chat": "Claude AI",
     "claude ai": "Claude AI",
+    "html5": "HTML",
+    "hooks": "React Hooks",
+    "postgresql": "PostgreSQL",
+    "postgres": "PostgreSQL",
+    "mysql": "MySQL",
+    "ms sql": "SQL Server",
+    "sql server": "SQL Server",
 }
 
 
@@ -75,6 +83,60 @@ class CandidateEvidence:
         self.profile = profile
         self.now = now or datetime.now(UTC)
         self.facts = [*profile.candidate_facts, *saved_duration_facts(), *extra_facts]
+
+    def engagement(self):
+        """Only a current explicit arrangement establishes freelance/permanent status."""
+        f = self.fact("employment.engagement_type", "employment")
+        return f.value if f else None
+
+    def documented_chronology(self, today=None):
+        """Union supported intervals using bounds for month-only dates, never guessed exact days.
+
+        This diagnostic does not replace reported discipline/technology durations.
+        Permanent totals exclude roles whose employment type has never been confirmed.
+        """
+        today = today or self.now.date()
+        def bounds(value, ongoing=False):
+            if value.lower() in {"present", "current", "now"} or ongoing and not value:
+                return today, today
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                d = date.fromisoformat(value); return d, d
+            if re.fullmatch(r"\d{4}-\d{2}", value):
+                y, m = map(int, value.split("-"))
+                return date(y, m, 1), date(y, m, calendar.monthrange(y, m)[1])
+            raise ValueError("Unsupported date precision")
+        def days(intervals):
+            total = 0; end = None
+            for start, stop in sorted(intervals):
+                if stop < start: continue
+                if end is None or start > end:
+                    total += (stop-start).days; end = stop
+                elif stop > end:
+                    total += (stop-end).days; end = stop
+            return total
+        roles=[]; invalid=[]
+        for w in self.profile.professional.work_history:
+            try:
+                start=bounds(w.start); stop=bounds(w.end, True)
+                # Inclusive working-day endpoints; starts retain their actual known precision.
+                lo=(start[1], min(stop[0], today)+timedelta(days=1))
+                hi=(start[0], min(stop[1], today)+timedelta(days=1))
+                if hi[1] < hi[0]: raise ValueError("Invalid interval")
+                roles.append((w,lo,hi))
+            except ValueError: invalid.append(w.company)
+        result={"as_of":today.isoformat(),"method":"Union of inclusive supported intervals; month-only dates are bounds, not asserted days", "invalid_roles":invalid}
+        for category in ["professional", "permanent", "freelance", "unspecified"]:
+            subset=[r for r in roles if category=="professional" or r[0].employment_type==category]
+            low=days([r[1] for r in subset]); high=days([r[2] for r in subset])
+            result[category]={"minimum_days":low,"maximum_days":high,"minimum_years":low/365.25,"maximum_years":high/365.25,
+                              "companies":[r[0].company for r in subset]}
+        result["uncovered_gaps"]=[]
+        frontier=None
+        for role in sorted(roles,key=lambda r:r[2][0]):
+            if frontier and frontier[2][1] < role[2][0]:
+                result["uncovered_gaps"].append({"after":frontier[0].end,"before":role[0].start})
+            if frontier is None or role[2][1] > frontier[2][1]: frontier=role
+        return result
 
     def current(self, fact):
         if fact.verification != "confirmed":

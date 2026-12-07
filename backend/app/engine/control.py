@@ -216,13 +216,24 @@ class DBHumanGate:
                     app.review_decision = "approve" if result == GateResult.APPROVE else "reject"
 
 
+def process_exists(pid: int | None) -> bool:
+    """A stale heartbeat is not proof that its process has exited (or that its PID is safe to reuse)."""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def agent_is_alive(st: AgentState) -> bool:
     if st.pid is None or st.heartbeat_at is None:
         return False
     if (utcnow() - st.heartbeat_at).total_seconds() > HEARTBEAT_STALE_S:
         return False
-    try:
-        os.kill(st.pid, 0)
-    except OSError:
+    if not process_exists(st.pid):
         return False
     return st.actual_state not in {ActualState.STOPPED, ActualState.IDLE, ActualState.ERROR}

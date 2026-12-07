@@ -176,7 +176,10 @@ def _extract_skills(text: str) -> tuple[tuple[str, int], ...]:
         return ()
     found: dict[str, int] = {}
     for s, rx in _compiled():
-        n = len(rx.findall(text))
+        matches=list(rx.finditer(text))
+        if s.name == "Web Performance":
+            matches=[m for m in matches if not (re.fullmatch(r"performance optimi[sz]ation",m[0],re.I) and re.search(r"Snowflake|Delta Lake|Synapse|database|SQL quer",text[max(0,m.start()-55):m.start()],re.I))]
+        n = len(matches)
         if n:
             found[s.name] = n
     return tuple(found.items())

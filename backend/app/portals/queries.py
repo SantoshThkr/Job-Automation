@@ -15,6 +15,7 @@ TARGET_TITLES = {
         "UI Engineer",
         "Frontend Lead",
         "JavaScript Developer",
+        "TypeScript Developer",
         "Angular Developer",
         "Frontend Software Engineer",
     ],
@@ -46,6 +47,13 @@ _OFF = re.compile(
     r"\b(?:manager|management|sales|accountant|graphic|designer|recruiter|marketing|director|internship|mobile|native|devops|tester|qa|research|scientist|training)\b",
     re.IGNORECASE,
 )
+
+def unrelated_occupation(title):
+    """Conservative card filter; an explicitly mixed engineering vacancy needs its JD."""
+    relevant = re.search(r"(?:front[ -]?end|react(?:\.?js)?|next\.?js|angular|full[ -]?stack|(?:gen|agentic|application)\s*ai|ai application)[^/]{0,35}(?:developer|engineer)|(?:developer|engineer)[^/]{0,30}(?:front[ -]?end|full[ -]?stack)", title, re.I)
+    if relevant:
+        return False
+    return bool(re.search(r"\b(?:accountants?|content writers?|graphic designers?|business analysts?|ppc (?:lead|manager|specialist)|research fellows?|spacecraft engineers?|social media managers?|sales executives?)\b", title, re.I))
 
 
 @dataclass
@@ -152,6 +160,9 @@ def compile_queries(portal, queries):
                     "general": "JavaScript",
                 }[family]
                 key = track + ":" + title.lower()
+        else:
+            # Broad family queries also find senior postings; requiring "Senior" drops valid mid-level vacancies.
+            title = re.sub(r"^Senior\s+", "", title, flags=re.I)
         groups.setdefault(key, QuerySpec(title, track, key)).aliases.append(raw)
     return list(groups.values())
 
@@ -163,6 +174,9 @@ def frontend_queries(portal: str, queries: list[str]) -> list[str]:
 
 def plan_searches(portal, queries, locations, *, history=None, budget=24, seed=0):
     """Interleave tracks; explore one less-tested family per track before productive queries."""
+    queries = list(queries)
+    if any(query_track(q) == "frontend" for q in queries) and not any("typescript" in q.lower() for q in queries):
+        queries.append("TypeScript Developer")
     specs = compile_queries(portal, queries)
     history = history or {}
     ordered = []

@@ -7,6 +7,11 @@ import re
 from app.matching.skills import canonicalize
 
 _SPECIAL = [
+    ("PostgreSQL", r"\bpostgres(?:ql)?\b"),
+    ("MySQL", r"\bmysql\b"),
+    ("SQL Server", r"\b(?:ms\s+sql|sql\s+server)\b"),
+    ("Oracle Database", r"\boracle\s+(?:db|database)\b"),
+    ("PL/SQL", r"\bpl/?sql\b"),
     ("Azure DevOps", r"\bazure\s+devops\b"),
     ("React Hooks", r"\b(?:react\s+)?hooks?\b"),
     ("Azure OpenAI", r"\bazure\s+openai\b"),

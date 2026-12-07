@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import subprocess
@@ -18,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.api.serializers import agent_dict, run_dict
 from app.config import PROJECT_ROOT, get_settings
 from app.db import get_db
-from app.engine.control import agent_is_alive
+from app.engine.control import agent_is_alive, process_exists
 from app.engine.recorder import add_event
 from app.models import ActualState, AgentMode, AgentState, DesiredState, Job, Run, utcnow
 
@@ -69,36 +70,59 @@ def spawn_agent() -> int:
     return proc.pid
 
 
+# Serializes API requests across threads and API processes. The worker retains its own lifetime lock.
+_start_lock = threading.Lock()
+
+
 @router.post("/start")
 def start(body: StartRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    st = AgentState.get(db)
-    if body.mode:
-        if body.mode not in {m.value for m in AgentMode}:
-            raise HTTPException(400, f"mode must be one of {[m.value for m in AgentMode]}")
-        st.mode = body.mode
-    if body.portals is not None:
-        bad = set(body.portals) - VALID_PORTALS
-        if bad:
-            raise HTTPException(400, "unknown portal(s); use naukri, linkedin, instahyre")
-        st.portals = list(dict.fromkeys(body.portals))
-    if body.repeat_minutes is not None:
-        st.repeat_minutes = max(0, body.repeat_minutes)
-    st.desired_state = DesiredState.RUNNING
-    alive = agent_is_alive(st)
-    if not alive:
+    if body.mode and body.mode not in {m.value for m in AgentMode}:
+        raise HTTPException(400, f"mode must be one of {[m.value for m in AgentMode]}")
+    if body.portals is not None and set(body.portals) - VALID_PORTALS:
+        raise HTTPException(400, "unknown portal(s); use naukri, linkedin, instahyre")
+    settings = get_settings()
+    settings.ensure_dirs()
+    with _start_lock, open(settings.data_path / "agent.start.guard", "a+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        st = AgentState.get(db)
+        db.refresh(st)
+        if process_exists(st.pid):
+            if st.desired_state == DesiredState.STOPPED:
+                raise HTTPException(409, "Recorded process still exists; wait for verified shutdown before starting")
+            return _state(db)  # duplicate Start: no spawn, configuration change or duplicate event
+        if not settings.agent_spawn_enabled:
+            return _state(db) | {"message": "Worker spawning is disabled; no agent started"}
+        # Maintenance and an independently started worker use this same stable lock inode.
+        with open(settings.data_path / "agent.lock.guard", "a+") as worker_guard:
+            try:
+                fcntl.flock(worker_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HTTPException(409, "Worker or maintenance lock is held; no agent started") from None
+        if body.mode:
+            st.mode = body.mode
+        if body.portals is not None:
+            st.portals = list(dict.fromkeys(body.portals))
+        if body.repeat_minutes is not None:
+            st.repeat_minutes = body.repeat_minutes
+        st.pid = None  # the recorded process has been verified absent
+        st.desired_state = DesiredState.RUNNING
         st.actual_state = ActualState.STARTING
         st.message = "Starting agent..."
         st.last_error = ""
         st.heartbeat_at = utcnow()
-        db.flush()
-        db.commit()
-        if get_settings().agent_spawn_enabled:
-            pid = spawn_agent()
-            st.pid = pid
-            log.info("Spawned agent process pid=%s", pid)
-    add_event(db, None, "agent_start", f"Start requested (mode={st.mode}, portals={st.portals or 'profile default'})")
-    db.flush()
-    return _state(db)
+        db.commit()  # the child must see the requested state
+        try:
+            st.pid = spawn_agent()
+        except Exception:
+            st.desired_state = DesiredState.STOPPED
+            st.actual_state = ActualState.ERROR
+            st.message = "Unable to start worker"
+            st.last_error = "Worker process spawn failed"
+            db.commit()
+            raise HTTPException(503, "Unable to start worker") from None
+        add_event(db, None, "agent_start", f"Start requested (mode={st.mode}, portals={st.portals or 'profile default'})")
+        db.commit()  # publish PID before releasing the cross-process Start lock
+        return _state(db)
 
 
 @router.post("/pause")
@@ -125,7 +149,8 @@ def resume(db: Session = Depends(get_db)) -> dict[str, Any]:
 def stop(db: Session = Depends(get_db)) -> dict[str, Any]:
     st = AgentState.get(db)
     st.desired_state = DesiredState.STOPPED
-    if not agent_is_alive(st):
+    if not process_exists(st.pid):
+        st.pid = None
         st.actual_state = ActualState.STOPPED
         st.message = "Stopped"
     db.flush()

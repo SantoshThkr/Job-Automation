@@ -27,6 +27,19 @@ def _salary(ctx, p, q, evidence):
     last = bool(
         re.search(r"last.?drawn|last (?:ctc|salary|compensation)|(?:current\s*[/|]\s*last|last\s*[/|]\s*current)", q)
     )
+    if (not expected and not last and evidence.engagement() == "freelance"
+            and re.search(r"current|present|(?:your|^\s*) ctc|^ctc\b", q)):
+        if ctx.field_type not in {"text", "textarea", "contenteditable"} or ctx.options:
+            return _missing("Current freelance income/compensation is unconfirmed; last permanent CTC is separate")
+        text = "Currently freelancing; current compensation/freelance income is not confirmed."
+        if p.professional.last_drawn_ctc_lpa is not None:
+            text += f" Last drawn permanent-employment total CTC: {p.professional.last_drawn_ctc_lpa:g} LPA."
+        if "notice" in q and p.professional.notice_period_days == 0:
+            text += " Notice period: 0 days."
+        if ctx.max_length and len(text) > ctx.max_length:
+            return _missing("Control is too short to preserve freelance/current versus historical pay meaning")
+        return Answer(text, .98, "profile", sources=["employment.engagement_type", "professional.last_drawn_ctc_lpa"],
+                      note="Freelance status is confirmed; income is not. No salary or availability inferred.")
     if re.search(r"minimum acceptable|minimum.*(?:accept|join)|lowest|walk.away|willing to accept|accept.*offer", q):
         return _missing("Minimum acceptable pay or acceptance of an employer offer is not an expected CTC range")
     expectation = evidence.fact("preference.expected_ctc")
@@ -226,6 +239,42 @@ def resolve_candidate(ctx, p, q):
     evidence = CandidateEvidence(p)
     if not evidence.facts:
         return None
+    if re.search(r"what\s*(?:%|percentage)|share of (?:your )?time|percentage of (?:your )?(?:time|code)", q):
+        return _missing("Daily time/code percentages are not established by capability or duration facts")
+    if re.fullmatch(r"(?:company|employer) name|(?:job )?title|designation", q) and not ctx.section and not ctx.options:
+        return _missing("Bare employment label needs current/last/applied-role/work-entry context")
+    if re.search(r"home\s*town|native (?:place|city|town)", q) and p.personal.hometown:
+        if re.search(r"street|postal|pin code|full address", q):
+            return _missing("Hometown does not establish a full address or postal code")
+        value = p.personal.hometown.split(",")[0] if "city" in q else p.personal.hometown
+        return Answer(value, .99, "profile", sources=["personal.hometown"], note="Hometown, not current/preferred location or permanent address")
+    if evidence.engagement() == "freelance":
+        if re.search(r"looking for.*next.*role", q) and "expect from" in q:
+            return _missing("Specific employer/role expectations have not been confirmed")
+        if re.search(r"direct payroll|payroll employee|employment restrictions|post.employment restrictions", q):
+            return _missing("Freelance status does not establish payroll arrangements or employment restrictions")
+        current_label = r"(?:(?:what is|what's|please enter|your)\s+)?(?:your\s+)?(?:current|present) "
+        if re.fullmatch(current_label + r"(?:company|employer|organi[sz]ation)(?: name)?[ ?]*", q):
+            return Answer(p.professional.current_company + " (freelance engagement)", .99, "profile",
+                          sources=["professional.current_company", "employment.engagement_type"])
+        if re.fullmatch(current_label + r"(?:(?:job )?title|designation|role)[ ?]*", q):
+            return Answer(p.professional.current_title, .99, "profile", sources=["professional.current_title"])
+        if re.search(r"why.*leav\w*.*current (?:position|role|job)", q):
+            return _missing("Reason for leaving the current freelance engagement is not confirmed")
+        if re.fullmatch(r"(?:your )?(?:last|previous) permanent (?:employer|company)(?: name)?[ ?]*", q):
+            return Answer(p.professional.last_employer, .99, "profile", sources=["professional.last_employer"])
+        if re.search(r"currently employed|currently working|are you employed|employment status|permanent.*(?:employed|employee)|(?:employed|employment).*permanent", q):
+            if re.search(r"permanent|full.time|salaried", q):
+                return Answer("No", .99, "profile", yes_no=False, sources=["employment.permanent_employed"])
+            offered = next((o for o in ctx.options if re.fullmatch(r"freelanc(?:e|er|ing)", o.strip(), re.I)), None)
+            if offered:
+                return Answer(offered, .99, "profile", sources=["employment.engagement_type"])
+            if "currently working" in q and (ctx.options or ctx.field_type in {"radio", "checkbox"}):
+                return Answer("Yes", .99, "profile", yes_no=True, sources=["employment.engagement_type"])
+            if ctx.options or ctx.field_type in {"radio", "checkbox"}:
+                return _missing("Currently freelance, not permanently employed; this binary/control needs compatible employment meaning")
+            return Answer("Currently freelancing as " + p.professional.current_title + " at " + p.professional.current_company
+                          + "; not in permanent employment", .99, "profile", sources=["employment.engagement_type", "employment.permanent_employed"])
     employment = evidence.fact("employment.employed")
     if re.search(r"why.*leaving.*current (?:position|role|job)", q) and employment and employment.value is False:
         return Answer(
@@ -298,7 +347,7 @@ def resolve_candidate(ctx, p, q):
             )
     if re.fullmatch(r"last\s*[/|]\s*current company name", q) and p.professional.last_employer:
         return Answer(
-            p.professional.last_employer + " (last employer; not currently employed)",
+            p.professional.last_employer + (" (last permanent employer; currently freelancing)" if evidence.engagement() == "freelance" else " (last employer; not currently employed)"),
             0.98,
             "profile",
             sources=["professional.last_employer", "employment.employed"],
@@ -481,6 +530,10 @@ def resolve_candidate(ctx, p, q):
         if word in q:
             topics = [topic]
             break
+    if re.search(r"\b(?:ms sql|sql server|mysql)\b", q) and not re.search(r"\bor\b|such as|e\.g", q):
+        topics = ["MySQL" if "mysql" in q else "SQL Server"]
+        if re.search(r"years?|months?|how long", q) and not evidence.duration(topics[0]):
+            return _missing("Generic SQL duration does not establish " + topics[0] + " professional tenure")
     if re.search(r"full[ -]?stack", q):
         topics = ["fullstack"]
     elif re.search(r"back[ -]?end experience|years.*back[ -]?end", q):
@@ -522,6 +575,19 @@ def resolve_candidate(ctx, p, q):
     ) and bool(re.search(r"experience|used|worked|working|knowledge|building|years.*(?:react|python|node)", q))
     if duration_question:
         ds = [evidence.duration(topic, scope) for topic in topics]
+        if re.search(r"\bmern\b|\bmean\b", q):
+            return _missing("Separate technology durations do not establish combined-stack tenure")
+        if len(topics) > 1 and set(topics) & {"SQL", "PostgreSQL", "MongoDB", "MySQL", "SQL Server"}:
+            if ctx.field_type in {"text", "textarea"} and not ctx.options and not yn:
+                values=[]
+                for topic,d in zip(topics,ds):
+                    if d:
+                        amount=f"{d.minimum:g}"if d.exact else f"{d.minimum:g}–{d.maximum:g}"if d.maximum is not None else f"{d.minimum:g}+"
+                        values.append(topic+": "+amount+" years")
+                    else: values.append(topic+": professional tenure unconfirmed")
+                return Answer("; ".join(values), .98, "profile", sources=[d.source for d in ds if d],
+                              note="Separate per-technology tenure, not one inferred aggregate or equivalent product duration")
+            return _missing("A single exact combined database tenure is not established by separate tool durations")
         if not any(ds) and not any(
             evidence.records("experience." + topic) or evidence.records("skill." + topic) for topic in topics
         ):

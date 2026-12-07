@@ -5,6 +5,12 @@ export type Portal = "naukri" | "linkedin" | "instahyre";
 
 export interface Stats {
   matching_skipped?: number;
+  matching_review?: number;
+  permission_holds?: number;
+  resume_coverage_holds?: number;
+  screening_holds?: number;
+  uncertain_submissions?: number;
+  submission_failures?: number;
   date_excluded?: number;
   manually_skipped?: number;
   duplicates?: number;

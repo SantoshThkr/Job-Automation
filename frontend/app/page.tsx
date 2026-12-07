@@ -12,7 +12,7 @@ import { MODE_LABEL, fmtDate, timeAgo } from "@/lib/format";
 
 const STAT_CARDS: { key: string; label: string; href: string }[] = [
   { key: "jobs_discovered", label: "Jobs discovered", href: "/jobs?posted=any" },
-  { key: "relevant_jobs", label: "Relevant jobs", href: "/jobs?decision=APPLY&posted=any" },
+  { key: "relevant_jobs", label: "Matching: eligible", href: "/jobs?decision=APPLY&posted=any" },
   { key: "applications", label: "Applications", href: "/jobs?status=APPLIED&posted=any" },
   { key: "skipped", label: "Skipped + duplicates", href: "/jobs?status=SKIPPED,DUPLICATE&posted=any" },
   { key: "failed", label: "Failed", href: "/jobs?status=FAILED&posted=any" },
@@ -76,7 +76,12 @@ export default function DashboardPage() {
 
       <GateBanner agent={agent.data} onChange={refreshAll} />
 
-      <p className="small muted">All-time totals. Open a run for its discovery, matching and posting-date breakdown.</p>
+      <p className="small muted">All-time totals. Eligibility does not authorize an application. Workflow holds can overlap.</p>
+      {s && <div className="card small">
+        <div><strong>Discovery:</strong> {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
+        <div><strong>Matching:</strong> {s.relevant_jobs} eligible · {s.matching_skipped ?? 0} rejected · {s.matching_review ?? 0} require review</div>
+        <div><strong>Application workflow:</strong> {s.resume_coverage_holds ?? 0} resume coverage holds · {s.screening_holds ?? 0} screening holds · {s.permission_holds ?? 0} permission holds · {s.submission_failures ?? 0} submission failures · {s.uncertain_submissions ?? 0} uncertain submissions</div>
+      </div>}
       <div className="stats">
         {STAT_CARDS.map((c) => (
           <Link key={c.key} href={c.href} className="stat">

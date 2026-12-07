@@ -893,7 +893,8 @@ class Orchestrator:
             job = s.get(Job, job_id)
             assert job is not None
             detail = result.to_dict()
-            detail["discovery_identity"] = {"potential_duplicate_job_id":potential_duplicate,"cached_details":bool(posting.extra.get("cached_details")),"requisition_id":posting.extra.get("requisition_id"),"complete_description":bool(posting.details_loaded)}
+            from app.portals.discovery import complete_description
+            detail["discovery_identity"] = {"potential_duplicate_job_id":potential_duplicate,"cached_details":bool(posting.extra.get("cached_details")),"requisition_id":posting.extra.get("requisition_id"),"complete_description":bool(posting.details_loaded) and complete_description(posting.description)}
             save_match(s, job, detail)
             add_event(s, job.id, "evaluated", f"{decision.value} (score {result.score}): {why}"[:1000],
                       run_id=self.run_id, data={"score": result.score, "decision": decision.value,

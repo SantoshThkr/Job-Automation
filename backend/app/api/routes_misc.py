@@ -62,11 +62,27 @@ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
                           Job.match_details["recency_skip"].as_string().is_not(None))
     return {
         "jobs_discovered": count(),
-        "relevant_jobs": count(or_(Job.decision == Decision.APPLY, Job.status == JobStatus.QUEUED,
-                                   Job.application.has())),
+        "relevant_jobs": count(Job.decision == Decision.APPLY),
+        "matching_review": count(Job.decision == Decision.MANUAL_REVIEW),
+        "permission_holds": count(Job.decision == Decision.APPLY, Job.status.in_([
+            JobStatus.SKIPPED, JobStatus.MANUAL_ACTION_REQUIRED, JobStatus.AWAITING_APPROVAL]), or_(
+                Job.status_reason.ilike("Platform restriction:%"),
+                Job.status_reason.ilike("%submission authorization is required%"))),
+        "resume_coverage_holds": count(Job.decision == Decision.APPLY,
+            Job.match_details["resume_adequacy"]["readiness_status"].as_string() == "NO_ADEQUATE_RESUME"),
+        "screening_holds": count(Job.status.in_([JobStatus.MANUAL_ACTION_REQUIRED, JobStatus.AWAITING_APPROVAL]),
+            or_(Job.status_reason.ilike("%screening%"), Job.status_reason.ilike("%question%"))),
+        "uncertain_submissions": db.scalar(select(func.count(Application.id)).where(
+            Application.submit_attempted.is_(True), Application.confirmed.is_(False),
+            Application.verification_state != "failed",
+            or_(Application.finished_at.is_not(None),
+                Application.status.not_in([JobStatus.APPLYING, JobStatus.AWAITING_APPROVAL])))) or 0,
+        "submission_failures": db.scalar(select(func.count(Application.id)).where(
+            Application.submit_attempted.is_(True), Application.confirmed.is_(False),
+            Application.verification_state == "failed")) or 0,
         "applications": by_status.get(JobStatus.APPLIED, 0),
         "skipped": by_status.get(JobStatus.SKIPPED, 0) + by_status.get(JobStatus.DUPLICATE, 0),
-        "matching_skipped": by_status.get(JobStatus.SKIPPED, 0) - manual_skips - date_excluded,
+        "matching_skipped": count(Job.decision == Decision.SKIP),
         "date_excluded": date_excluded,
         "manually_skipped": manual_skips,
         "duplicates": by_status.get(JobStatus.DUPLICATE, 0),

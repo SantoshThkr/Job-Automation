@@ -53,6 +53,8 @@ def _parse_ym(value: str, today: date) -> date | None:
     m = re.match(r"(\d{4})(?:-(\d{1,2}))?", v)
     if not m:
         return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        return date.fromisoformat(v)
     return date(int(m.group(1)), int(m.group(2) or 1), 1)
 
 
@@ -106,6 +108,8 @@ def first_person(summary: str, current: bool = True) -> str:
         return f"{'am' if current else 'was'} also involved {rest}".strip()
     if low in {"responsible", "focused"}:
         return f"{'am' if current else 'was'} {low} {rest}".strip()
+    if low in {"contribute", "analyse", "analyze", "evaluate"}:
+        return f"{low} {rest}".strip()
     if re.fullmatch(r"(?:lead|own|build|manage|develop|design|maintain|drive|work|create|deliver|implement)s", low):
         return f"{low[:-1]} {rest}".strip()
     if low.endswith("ed") or low in {"built", "led", "ran", "wrote", "made", "drove", "built,"}:
@@ -126,6 +130,12 @@ class CandidateKnowledge:
         self.today = today or date.today()
         self.facts: list[Fact] = []
         p, pr = profile.personal, profile.professional
+        self.documented_chronology = self.evidence.documented_chronology(self.today)
+        documented = self.documented_chronology["professional"]
+        self._add("professional.documented_chronology",
+                  f"Listed professional intervals cover {documented['minimum_days']}–{documented['maximum_days']} calendar days as of {self.today}; month-only dates are bounds and overlaps are merged. "
+                  "This is a diagnostic subtotal, separate from candidate-reported overall and technology durations. Gaps and unconfirmed employment types must not be filled in.",
+                  "chronology", scope="professional", verification="derived")
         if pr.summary and "YOUR_" not in pr.summary:
             self._add("professional.summary", pr.summary, "summary")
         for i, h in enumerate(pr.highlights):
@@ -136,6 +146,8 @@ class CandidateKnowledge:
                 continue
             span = f"{w.start or '?'} to {w.end or 'present'}"
             text = f"{w.title} at {w.company} ({span})" + (f": {w.summary}" if w.summary else "")
+            if w.employment_type != "unspecified":
+                text += f" Engagement type: {w.employment_type}."
             if w.technologies:
                 text += f" Technologies: {', '.join(w.technologies)}."
             self._add(f"professional.work_history[{i}]", text, "role",

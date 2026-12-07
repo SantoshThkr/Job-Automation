@@ -998,13 +998,24 @@ def h_grad_year(ctx, p, q):
 
 def h_grade(ctx, p, q):
     ed, levels = education_for(q, p)
+    if len(levels) > 1 and re.search(r"\band\b|&|\bboth\b", q):
+        entries = [next((e for e in p.professional.education if _entry_level(e.degree) == level), None) for level in levels]
+        if all(e and e.grade for e in entries) and ctx.field_type in {"text", "textarea"} and not ctx.options:
+            return Answer("; ".join(f"{e.degree}: {e.grade}" for e in entries), .98, "profile", sources=["professional.education"])
+        return _missing("Combined education marks need separate compatible fields or a qualified text control")
     if ed is None and levels:
         return _missing(f"professional.education[{levels[0]}].grade")
     if ed is not None and not ed.grade and not levels:
         graded = [e for e in p.professional.education if e.grade]  # the highest entry that has a grade
         ed = max(graded, key=lambda e: (_degree_level(e.degree) or 0, e.end_year or 0)) if graded else ed
-    return Answer(ed.grade, 0.93, "profile", note=f"{ed.degree} grade") if ed and ed.grade else \
-        _missing(f"professional.education[{_entry_level(ed.degree) if ed else ''}].grade")
+    if ed and ed.grade:
+        percentage = ed.grade_unit == "percentage" or ed.grade.endswith("%")
+        if percentage and re.search(r"cgpa|\bgpa\b|out of (?:4|10)|1 to 10", q) and (not re.search(r"percentage|%", q) or ctx.field_type == "number"):
+            return _missing("Confirmed percentage cannot be converted to CGPA or another grading scale")
+        numeric = float(ed.grade.rstrip("%")) if re.fullmatch(r"\d+(?:\.\d+)?%?", ed.grade) else None
+        value = f"{numeric:g}" if numeric is not None and ctx.field_type == "number" else ed.grade
+        return Answer(value, .98, "profile", numeric=numeric, note=f"{ed.degree} grade; {ed.grade_unit or 'recorded units'}", sources=["professional.education"])
+    return _missing(f"professional.education[{_entry_level(ed.degree) if ed else ''}].grade")
 
 
 def h_field_of_study(ctx, p, q):

@@ -42,7 +42,7 @@ def chronology_conflicts(profile, text):
 
 def rank_documents(profile, job, analysis):
     ev = CandidateEvidence(profile)
-    description = job.description
+    description = analysis.get("requirements", {}).get("scoped_description", job.description)
     duties = analysis.get("requirements", {}).get("duties", [])
     work = "\n".join(duties) or description
     fe = bool(
@@ -126,6 +126,15 @@ def rank_documents(profile, job, analysis):
             1 if has_backend and re.search(r"authentication|JWT|Redis|database", owned, re.IGNORECASE) else 0.25
         )
         ai_depth = 1 if has_ai and re.search(r"Client project|client release", text, re.IGNORECASE) else 0.25
+        # Content specialization, not filename/default-ID bonuses: the first-page summary
+        # carries the candidate-approved document's intended engineering focus.
+        summary = text.split("PROFILE", 1)[-1].split("TECHNICAL SKILLS", 1)[0]
+        focus_category = (
+            "fullstack_ai" if re.search(r"LLM applications|AI application", summary, re.I)
+            else "fullstack" if re.search(r"Full.stack engineer", summary, re.I)
+            else "frontend" if re.search(r"Frontend engineer", summary, re.I) else None
+        )
+        specialization = 15 if focus_category == category else 0
         scores = {
             "frontend": round(70 * frontend_depth + 30 * content_overlap, 1),
             "fullstack": round(35 * frontend_depth + 45 * backend_depth + 20 * content_overlap, 1),
@@ -184,7 +193,7 @@ def rank_documents(profile, job, analysis):
         if not strengths[category]:
             gaps.append("Document lacks clear owned work for target category " + category)
         row.update(
-            score=scores[category],
+            score=scores[category] + specialization,
             target_category=category,
             target_scores=scores,
             matched=sorted(focus & skills),
@@ -202,5 +211,5 @@ def rank_documents(profile, job, analysis):
         )
         ranked.append(row)
     return sorted(
-        ranked, key=lambda r: (not r["conflicts"], r["category_match"], r["score"], r["default"]), reverse=True
+        ranked, key=lambda r: (not r["conflicts"], r["adequate"], r["category_match"], r["score"], r["default"]), reverse=True
     )

@@ -77,6 +77,8 @@ def _recruiter_title(title: str) -> bool:
 
 
 def _excluded_title_keyword(profile: Profile, title: str) -> str | None:
+    if re.search(r"/|\bor\b|\(",title,re.I) and re.search(r"(?:react|angular|front[ -]?end|full[ -]?stack)[^/)]{0,30}(?:developer|engineer)",title,re.I):
+        return None  # mixed roles require the JD; mandatory platforms are still evaluated below
     variants = [title, normalize_title_aliases(title)]
     for keyword in profile.job_preferences.excluded_title_keywords:
         if keyword.strip().casefold() in {"fresher", "junior", "entry-level", "entry level", "senior", "staff", "lead"}:
@@ -221,7 +223,10 @@ def _score_ratio(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> 
     if a.title_category == "fullstack" and ratio < min_ratio:
         ctx.flags.append(f"Full-stack role is backend-heavy (frontend ≈ {pct}%; {share_evidence(a)})")
     if a.title_category in {"generic", "other"} and ratio < min_ratio:
-        ctx.flags.append(f"Generic title and frontend share is only ≈ {pct}% ({share_evidence(a)})")
+        if re.search(r"(?:develop|design|build)[^.\n]{0,65}software applications",job.description,re.I):
+            ctx.reasons.append("General software application responsibilities fit candidate engineering evidence; frontend share is diagnostic")
+        else:
+            ctx.flags.append("Generic role lacks clear target application-engineering responsibilities")
     return max(0.0, min(100.0, score))
 
 
@@ -367,6 +372,11 @@ def _score_location(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) 
 
 
 def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None = None) -> MatchResult:
+    from app.matching.requirements import scoped_description
+    description, scope_note = scoped_description(job.title, job.description)
+    if scope_note:
+        job=replace(job,description=description)
+        analysis=None
     card_title = job.title
     # Some cards carry an internal grade or one stack keyword. Use an explicit
     # role declaration at the start of the JD when it also specifies both stacks.
@@ -417,6 +427,14 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
         category = "fullstack" if {"fullstack", "fullstack_ai"} & set(obligations.tracks) else obligations.tracks[0]
         a = replace(a, title_category=category)
     ctx = _Ctx()
+    if scope_note:
+        a.requirements["scoped_description"] = description
+        (ctx.flags if not description else ctx.reasons).append(scope_note)
+    if re.search(r"(?:\.\.\.|…)\s*$",job.description) and len(job.description)<350:
+        ctx.flags.append("Truncated retained description: full requirements must be verified")
+    from app.portals.queries import unrelated_occupation
+    if unrelated_occupation(job.title):
+        ctx.blockers.append("Unrelated occupation: "+job.title)
     matched: list[str] = []
     missing: list[str] = []
 
@@ -519,6 +537,8 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
                                                     job.description, re.I):
         ctx.blockers.append("Management role: the description assigns leadership of engineering teams")
     _employment_and_kind(job, a, ctx)
+    if re.search(r"\b(?:developer|engineer) internship\b",job.description[:400],re.I):
+        ctx.flags.append("Description identifies an internship; confirm interest rather than treating it as a permanent engineering vacancy")
     weights = dict(WEIGHTS)
     if a.title_category == "fullstack" or {"fullstack", "fullstack_ai"} & set(obligations.tracks):
         # FE share is irrelevant to eligibility for these tracks; normalize the remaining fit components.
@@ -698,6 +718,9 @@ def title_prescreen(profile: Profile, title: str) -> list[str]:
     from app.matching.analyzer import classify_title, title_seniority
 
     reasons: list[str] = []
+    from app.portals.queries import unrelated_occupation
+    if unrelated_occupation(title):
+        return ["Unrelated occupation: "+title]
     if _recruiter_title(title):
         return ["Recruiter role: the job title identifies recruiting as the occupation"]
     if (keyword := _excluded_title_keyword(profile, title)) and keyword.casefold() != "java developer":

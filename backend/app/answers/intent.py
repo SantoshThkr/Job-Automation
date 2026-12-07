@@ -211,6 +211,11 @@ def question_skills(question: str) -> list[str]:
                 broad.add("Generative AI")
             elif topic == "Full Stack Python":
                 broad.add("Python")
+            elif topic in {"PostgreSQL", "MySQL", "SQL Server", "Oracle Database", "PL/SQL"}:
+                # Product aliases are useful for matching, not interchangeable personal tenure.
+                generic = re.sub(r"\bpostgres(?:ql)?\b|\bmysql\b|\bms\s+sql\b|\bsql\s+server\b|\boracle\s+(?:db|database)\b|\bpl/?sql\b", "", question, flags=re.I)
+                if not re.search(r"\bsql\b", generic, re.I):
+                    broad.add("SQL")
             else:
                 broad.add(topic.rsplit(" ", 1)[0])
         found = [s for s in found if s not in broad]

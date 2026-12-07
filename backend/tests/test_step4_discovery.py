@@ -25,7 +25,7 @@ TITLES = [s for values in TARGET_TITLES.values() for s in values]
 def test_all_requested_titles_covered_without_duplicate_queries(portal):
     specs = compile_queries(portal, TITLES)
     assert {s.track for s in specs} == set(TARGET_TITLES)
-    assert sum(len(s.aliases) for s in specs) == 29
+    assert sum(len(s.aliases) for s in specs) == 30
     assert len({s.group for s in specs}) == len(specs) < 29
     for title in TITLES:
         assert query_track(title)
@@ -67,13 +67,13 @@ def test_track_exploration_budget_and_no_permanent_empty_query_ban():
         "naukri",
         ["Frontend Developer", "React Developer", "Next.js Developer"],
         ["Noida"],
-        budget=3,
+        budget=4,
         history={
             "frontend:react": {"searches": 10, "unique": 100, "relevant_unique": 10},
             "frontend:next": {"searches": 10, "unique": 0, "relevant_unique": 0},
         },
     )
-    assert [s.group for s, city in p] == ["frontend:general", "frontend:react", "frontend:next"]
+    assert [s.group for s, city in p] == ["frontend:general", "frontend:typescript", "frontend:react", "frontend:next"]
 
 
 def test_one_overlapping_page_is_not_exhaustion():

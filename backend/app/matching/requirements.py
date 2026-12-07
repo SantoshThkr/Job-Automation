@@ -44,6 +44,15 @@ _NAMED = {
     "Command-based architecture": r"\bcommand[ -]based\b",
     "Event sourcing": r"\bevent[ -]sourcing\b",
     "Snowflake": r"\bSnowflake\b",
+    "Flux": r"\bFlux\b",
+    "Model selection": r"\bmodel selection\b",
+    "Production application support": r"\bL[23]\s*/\s*L?[23]\b|(?:application|production) support\s*/\s*(?:production|site) support",
+    "US/Europe client delivery": r"(?:worked|experience) with (?:US|United States)\s*(?:/|and)\s*(?:Europe|European)(?:[- ]based)? clients",
+    "AI production ownership": r"(?:architecture and )?production ownership of (?:complex )?AI systems",
+    "Boomi AtomSphere": r"\bBoomi(?: AtomSphere)?\b",
+    "SAP BTP": r"\bSAP BTP\b",
+    "SAP UI5": r"\bSAP UI5\b",
+    "ABAP": r"\bABAP\b",
     "AgentCore": r"\bAgentCore\b",
     "Cosmos DB": r"\bCosmos\s?DB\b",
     "D365 Commerce": r"\bD365 Commerce\b|Dynamics 365 Commerce",
@@ -51,12 +60,12 @@ _NAMED = {
     "Spryker": r"\bSpryker\b",
     "Team leadership": r"(?:previous|prior|proven|experience (?:in|with)).{0,35}(?:team lead|leadership|mentoring)|experience leading (?:technical initiatives|engineering teams)",
 }
-_REQUIRED = r"Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking For|What You.?ll Need|Requirements"
-_OPTIONAL = r"Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Have|Good[ -]to[ -]Have|Bonus Points(?: If You)?|Desirable Skills|Additional skills preferred"
+_REQUIRED = r"Technical and Professional Requirements|Technical skillsets|Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking For|What You.?ll Need|Requirements"
+_OPTIONAL = r"Preferred candidate profile|Additional\s*/\s*Good to Have|Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Have|Good[ -]to[ -]Have|Bonus Points(?: If You)?|Desirable Skills|Additional skills preferred"
 _DUTIES = (
     r"Key Responsibilities|Responsibilities|What You.?ll Be Doing|What you will do|Your Impact|Your Role\s*&\s*Impact"
 )
-_OTHER = r"Role Summary|Detailed JD|Company Description|About the Company|About Us|Benefits|What We Offer|Required Details|How to Apply|Education Qualification"
+_OTHER = r"Perks and benefits|Role Summary|Detailed JD|Company Description|About the Company|About Us|Benefits|What We Offer|Required Details|How to Apply|Education Qualification"
 _HEADERS = re.compile(r"\b(" + _OPTIONAL + "|" + _REQUIRED + "|" + _DUTIES + "|" + _OTHER + r")\s*:?\s*", re.IGNORECASE)
 _OPTIONAL_CUE = re.compile(
     r"\boptional\b|\bpreferred\b|nice.to.have|good.to.have|\bbonus\b|desirable|beneficial|advantage|\ba plus\b|willingness to learn|willing to learn",
@@ -80,7 +89,7 @@ _AI_WORK = re.compile(
     re.IGNORECASE,
 )
 _NON_ENGINEERING = re.compile(
-    r"cold calling|lead generation|brand partnerships|creative strateg|video production|spare parts catalog|HR policies|employee onboarding|executive calendars|staffing.{0,30}sales",
+    r"experience in communication roles|protein expression|microbiome analysis|immunoassay|develop and execute sales strategies|analy[sz]e sales data|cold calling|lead generation|brand partnerships|creative strateg|video production|spare parts catalog|HR policies|employee onboarding|executive calendars|staffing.{0,30}sales",
     re.IGNORECASE,
 )
 
@@ -126,9 +135,35 @@ class Requirements:
         return asdict(self)
 
 
+def scoped_description(title, description):
+    """A multi-post advert is source data, not one combined job description."""
+    if not re.search(r"qualifications and experience differ from post to post|Post Name\(s\)", description, re.I):
+        return description, ""
+    lines = description.splitlines()
+    headings = []
+    for i, line in enumerate(lines[:-1]):
+        following = next((v.strip() for v in lines[i + 1:] if v.strip()), "")
+        if (len(line.strip()) < 90 and re.match(r"Experience\s*:", following, re.I)
+                and re.search(r"developer|engineer|designer|analyst|writer|\bhead\b", line, re.I)):
+            headings.append((i, line.strip()))
+    if len(headings) < 2:
+        return description, ""
+
+    def normalize(value):
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    chosen = next((k for k, (_, name) in enumerate(headings) if normalize(name) == normalize(title)), None)
+    if chosen is None:
+        return "", "Multi-vacancy advert: selected role section is missing; obtain that role's full description"
+    start, name = headings[chosen]
+    end = headings[chosen + 1][0] if chosen + 1 < len(headings) else len(lines)
+    return "\n".join(lines[start:end]), "Scoped multi-vacancy advert to selected role: " + name
+
+
 def clauses(text: str):
     # Split inline headings as well as bullet/newline JDs. Do not use the title or portal tags as obligations.
     text = re.sub(r"(?<=[a-z])\.(?=[A-Z][a-z])", ".\n", text or "")
+    text = re.sub(r"\s+(?=(?:Technical skillsets|Additional\s*/\s*Good to Have)\s*:)", "\n", text, flags=re.I)
     text = re.sub(
         r"(?im)^[ \t]*[^\n:]{1,70}\((mandatory|required|preferred|good to have)\)[ \t]*:?[ \t]*$",
         lambda m: "Requirements:" if m[1].lower() in {"mandatory", "required"} else "Preferred Skills:",
@@ -165,6 +200,13 @@ def clauses(text: str):
                 else "context"
             )
             continue
+        preference = re.search(r",\s*(?:preferably|ideally)\s+", line, re.I)
+        if preference:
+            prefix = line[:preference.start()]
+            strength = "required" if section == "required" or _MUST.search(prefix) else "duty" if section == "duties" else "context"
+            yield prefix, strength, section
+            yield line[preference.end():], "preferred", section
+            continue
         # An item-level preference does not change the section for subsequent mandatory items.
         strength = (
             "required"
@@ -196,6 +238,8 @@ def _skill_spans(text: str):
                 start = m.start()
                 if d.name == "Express" and (label := re.search(r"express", m[0], re.IGNORECASE)):
                     start += label.start()
+                if d.name == "Web Performance" and re.search(r"Snowflake|Delta Lake|Synapse|database|SQL quer", text[max(0,start-55):start], re.I) and not re.search(r"web|page|vitals|render", text, re.I):
+                    continue
                 spans.append((start, m.end(), d.name))
     for name, rx in _NAMED.items():
         spans.extend((m.start(), m.end(), name) for m in re.finditer(rx, text, re.IGNORECASE))
@@ -210,6 +254,7 @@ def _skill_spans(text: str):
 
 def _groups(text: str, strength: str):
     original = text
+    text = re.sub(r"(\b(?:Angular|React|Next\.?js|Vue)\s*(?:v\s*)?\d+(?:\.\d+)*)\+", r"\1", text, flags=re.I)
     # A parenthesized alias must not break one library-choice list into separate prerequisites.
     if re.match(r"(?:Client-side state management|Server-state/data fetching)\s*:", text, re.IGNORECASE):
         names = list(dict.fromkeys(span[2] for span in skill_spans(text)))
@@ -339,6 +384,12 @@ _EXP = re.compile(
 
 
 def experience_requirements(text: str, strength: str):
+    def tenure_spans(value):
+        # Keep matching's broad SQL taxonomy for relevance; experience axes stay product-specific.
+        products=[(m.start(),m.end(),precise_topics(m[0])[0])for m in re.finditer(
+            r"\bpostgres(?:ql)?\b|\bmysql\b|\bms\s+sql\b|\bsql\s+server\b|\boracle\s+(?:db|database)\b|\bpl/?sql\b", value, re.I)]
+        return list(dict.fromkeys(next((p for p in products if p[0]<end and start<p[1]),(start,end,skill))
+                                  if skill=="SQL"else(start,end,skill)for start,end,skill in skill_spans(value)))
     found = []
     matches = list(_EXP.finditer(text))
     for i, m in enumerate(matches):
@@ -350,6 +401,8 @@ def experience_requirements(text: str, strength: str):
             continue
         tail = text[m.end() : matches[i + 1].start() if i + 1 < len(matches) else len(text)]
         before = text[max(0, m.start() - 70) : m.start()]
+        if re.search(r"\bage\b|\baged\b", before, re.I) and not re.match(r"\s*(?:of\s+)?(?:work |professional |relevant )?experience", tail, re.I):
+            continue
         if re.search(r"of (?:industry presence|history|excellence)|in business", tail, re.IGNORECASE):
             continue
         if re.search(r"company|founded|established|legacy", before, re.IGNORECASE) and not re.search(
@@ -366,7 +419,9 @@ def experience_requirements(text: str, strength: str):
         lower = scope.lower()
         axis = "overall"
         skills = []
-        if re.search(r"overall|total|professional software", lower):
+        if re.search(r"(?:ai|machine learning).{0,70}\bor\s+software (?:development|engineering)", lower):
+            axis = "overall"  # explicit alternative; this does not prove AI production ownership
+        elif re.search(r"overall|total|professional software", lower):
             axis = "overall"
         elif re.search(r"distributed systems?", lower):
             axis = "distributed_systems"
@@ -379,7 +434,7 @@ def experience_requirements(text: str, strength: str):
                 scope[: specific.start()],
                 re.IGNORECASE,
             )
-            and (named := skill_spans(scope[specific.end() :]))
+            and (named := tenure_spans(scope[specific.end() :]))
             and named[0][0] < 3
         ):
             axis = "skill"
@@ -410,7 +465,7 @@ def experience_requirements(text: str, strength: str):
         ):
             axis = "overall"
         else:
-            skills = list(dict.fromkeys(s[2] for s in skill_spans(scope)))[:3]
+            skills = list(dict.fromkeys(s[2] for s in tenure_spans(scope)))[:3]
             if skills:
                 axis = "skill"
             elif re.search(r"years?\s*(?:in|with|of|using)?\s*$", before, re.IGNORECASE):
@@ -519,7 +574,14 @@ def analyze_requirements(job) -> Requirements:
             )
             ai = ai or bool(_AI_WORK.search(text))
         if not collaboration and (strength == "required" or strength == "preferred" or (is_duty and action)):
-            for ob in _obligations(text, strength):
+            # A career-domain alternative is not a cumulative list of mandatory AI/ML skills.
+            # Remove only that phrase, preserving explicit requirements before/after it.
+            alternative = re.search(
+                r"(?:applied\s+)?\b(?:AI|machine learning).{0,70}\bor\s+software (?:development|engineering)",
+                text, re.I,
+            )
+            obligation_text = text[:alternative.start()] + text[alternative.end():] if alternative else text
+            for ob in _obligations(obligation_text, strength):
                 key = (tuple(tuple(p) for p in ob.paths), ob.strength, ob.evidence)
                 if key not in seen:
                     out.obligations.append(ob)
@@ -575,10 +637,20 @@ def analyze_requirements(job) -> Requirements:
         out.experience.extend(experience_requirements(job.experience_text, "context"))
         for exp in out.experience:
             exp.source = "listing"
+    listing = list(_EXP.finditer(job.experience_text or ""))
+    if listing and listing[0][2]:
+        low, high = float(listing[0][1]), float(listing[0][2])
+        for exp in list(out.experience):
+            digits = str(int(exp.minimum))
+            if (exp.source == "description" and exp.maximum is None and len(digits) == 2
+                    and exp.minimum >= 20 and low <= int(digits[0]) < int(digits[1]) <= high):
+                out.ambiguities.append(f"Malformed experience token {digits} years conflicts with listing {low:g}-{high:g}; verify the original range")
+                out.experience.remove(exp)
     return out
 
 
 CORE_PLATFORMS = {
+    "SAP BTP", "SAP UI5", "ABAP",
     "Java",
     "Spring Boot",
     ".NET",
@@ -721,6 +793,10 @@ def _transferable_support(ob, mine, evidence):
     ):
         return []
     owned = [f for f in evidence if f.kind in {"role", "project", "resume_project", "resume_skill"}]
+    if (ob.skills - mine <= {"Enzyme", "Flux"}
+            and re.search(r"knowledge of React tools including", ob.evidence, re.I)
+            and {"React", "Redux"} <= mine and mine & {"Jest", "React Testing Library", "Playwright"}):
+        return [f.key for f in owned if re.search(r"Jest|Testing Library|Playwright|Redux", f.text, re.I)]
     if (
         ob.skills <= {"React Query", "SWR", "RTK Query"}
         and re.match(r"Server-state/data fetching\s*:", ob.evidence, re.IGNORECASE)
@@ -765,7 +841,8 @@ def evaluate_experience(requirements, profile):
                     if key in ranges and ranges[key][0] >= req.minimum
                     else 2
                     if key in ranges and ranges[key][1] is not None and ranges[key][1] < req.minimum
-                    else 1
+                    else 1,
+                    -(ranges[key][1] if ranges[key][1] is not None else ranges[key][0]) if key in ranges else 0
                 ),
             )
             keys = [key for key in keys if key not in options] + [best]

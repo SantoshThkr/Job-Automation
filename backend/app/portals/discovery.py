@@ -9,6 +9,11 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from app.models import utcnow
 
 
+def complete_description(text):
+    text=(text or "").strip()
+    return bool(text) and not (len(text)<350 and re.search(r"(?:\.\.\.|…)\s*$",text))
+
+
 def canonical_url(url):
     if not url:
         return ""
@@ -45,7 +50,7 @@ def canonical_url(url):
 
 
 def identity_relation(a, b):
-    if a.portal == b.portal and a.external_id == b.external_id:
+    if a.portal == b.portal and a.external_id and a.external_id == b.external_id:
         return "same"
     pa = getattr(a, "extra", {}) or (getattr(a, "match_details", {}) or {}).get("discovery_identity", {})
     pb = getattr(b, "extra", {}) or (getattr(b, "match_details", {}) or {}).get("discovery_identity", {})
@@ -53,7 +58,7 @@ def identity_relation(a, b):
     company = lambda s: re.sub(r"\W+", " ", (s or "").lower()).strip()
     if ra and rb and ra != rb:
         return "distinct"
-    if ra and rb and company(a.company) == company(b.company):
+    if ra and rb and company(a.company) and company(a.company) == company(b.company):
         return "same"
     left = {canonical_url(getattr(a, attr, None)) for attr in ["url", "external_url"]} - {""}
     right = {canonical_url(getattr(b, attr, None)) for attr in ["url", "external_url"]} - {""}

@@ -22,7 +22,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -385,6 +385,31 @@ class Answerer:
             if not usable(h.question or ctx.question, h.answer, status=h.status, updated_at=h.updated_at,
                           expires_at=h.expires_at):
                 return False
+            from app.candidate import CandidateEvidence, identity
+            evidence = CandidateEvidence(self.profile)
+            query = normalize_question(ctx.question)
+            arrangement = evidence.fact("employment.engagement_type", "employment")
+            if arrangement and not consent_commitment(ctx.question) and re.search(r"current|present|employment status|reason for change", query):
+                # A changed work arrangement invalidates old current-company/status/pay answers,
+                # not historical employer/last-drawn facts or unrelated employer consent.
+                if re.search(r"company|employer|organi[sz]ation|designation|title|employ|working|salary|ctc|compensation|reason for change", query) and not re.search(r"last.drawn|previous|past|last permanent", query):
+                    try:
+                        changed = datetime.fromisoformat(arrangement.confirmed_at)
+                    except ValueError:
+                        return False
+                    changed = changed.replace(tzinfo=changed.tzinfo or UTC)
+                    saved = h.updated_at
+                    if saved is None or saved.replace(tzinfo=saved.tzinfo or UTC) < changed:
+                        return False
+            key_for_context = canonical_key(ctx.question) or ""
+            if key_for_context.startswith("skill years: "):
+                duration = evidence.duration(key_for_context.split(": ", 1)[1])
+                if duration and evidence.records("experience." + identity(key_for_context.split(": ", 1)[1])):
+                    from app.answers.memory_policy import exact_years
+                    if not duration.exact or exact_years(h.answer) != duration.minimum:
+                        return False
+                    if re.search(r"production|ownership|administration|leadership|personal", query) and not re.search(r"production|ownership|administration|leadership|personal", h.question or "", re.I):
+                        return False
             if h.scope == "job":
                 return bool(c and t) and h.job_key == t and h.company == c
             if h.scope == "company":

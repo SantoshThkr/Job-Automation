@@ -35,6 +35,7 @@ class Personal(_Model):
     phone: str = ""
     phone_country_code: str = "+91"
     current_city: str = ""
+    hometown: str = ""  # not current residence, permanent address or preferred location
     state: str = ""
     country: str = "India"
     postal_code: str = ""
@@ -63,6 +64,7 @@ class Education(_Model):
     start_year: int | None = None
     end_year: int | None = None
     grade: str = ""
+    grade_unit: str = ""  # e.g. percentage; never infer CGPA equivalence
     study_mode: str = ""
 
 
@@ -74,6 +76,7 @@ class WorkExperience(_Model):
     location: str = ""
     summary: str = ""
     technologies: list[str] = Field(default_factory=list)
+    employment_type: str = "unspecified"  # permanent, freelance, contract, or unconfirmed
 
 
 class ExperienceRange(_Model):
@@ -92,6 +95,7 @@ class ExperienceRange(_Model):
 
 class Professional(_Model):
     employed: bool | None = None
+    engagement_type: str = "unspecified"  # current working arrangement, separate from permanent employment
     last_employer: str = ""
     last_drawn_ctc_lpa: float | None = None
     current_title: str = ""
@@ -290,6 +294,8 @@ class Profile(_Model):
             "total_experience_years": pr.total_experience_years,
             "candidate_facts": [f.model_dump() for f in self.candidate_facts],
             "employment_status": pr.employed,
+            "engagement_type": pr.engagement_type,
+            "reported_experience_ranges": {k: v.model_dump() for k,v in pr.experience_ranges.items()},
             "notice_period_days": pr.notice_period_days,
             "summary": pr.summary,
             "highlights": pr.highlights,
