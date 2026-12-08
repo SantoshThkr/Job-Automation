@@ -10,7 +10,7 @@ from sqlalchemy import select
 from app.db import session_scope
 from app.engine.recorder import add_event, find_duplicate, save_match, set_status
 from app.matching.analyzer import JobInput
-from app.matching.matcher import JobMatcher
+from app.matching.matcher import JobMatcher, preparation_match
 from app.engine.recency import adjust, current_window
 from app.matching.posting import Window, listing_closed, posted_of, verdict
 from app.matching.rules import decision_reason
@@ -43,7 +43,7 @@ def refresh_match(s, job, profile, window, *, run_id=None, dry=False):
     from app.matching.revisions import revisions
     if not safe_to_reconsider(job):
         raise ValueError("Only safe unsubmitted eligibility records may be refreshed")
-    result = JobMatcher(profile, None).evaluate_rules_only(JobInput(
+    result = preparation_match(JobMatcher(profile, None), job, JobInput(
         title=job.title, description=job.description or "", company=job.company or "",
         location=job.location or "", experience_text=job.experience_text or "",
         salary_text=job.salary_text or "", skills=list(job.skills or [])))

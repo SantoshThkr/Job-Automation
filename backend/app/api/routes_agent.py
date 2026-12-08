@@ -92,6 +92,9 @@ def start(body: StartRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
             return _state(db)  # duplicate Start: no spawn, configuration change or duplicate event
         if not settings.agent_spawn_enabled:
             return _state(db) | {"message": "Worker spawning is disabled; no agent started"}
+        from app.profile import get_profile
+        if not get_profile().workflow.permitted_origins:
+            raise HTTPException(409, "Platform permission hold: no permitted portal or ATS workflow is configured. Worker not started.")
         # Maintenance and an independently started worker use this same stable lock inode.
         with open(settings.data_path / "agent.lock.guard", "a+") as worker_guard:
             try:

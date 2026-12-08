@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 
-from app.ai.job_assistant import AIResponseError, AIUnavailable, JobAssistant
+from pydantic import ValidationError
+
+from app.ai.job_assistant import AIResponseError, AIUnavailable, JobAssistant, JobUnderstanding
 from app.matching.analyzer import JobInput, analyze_job
 from app.matching.rules import MatchResult, evaluate_rules, preferences_rev
 from app.models import Decision
@@ -71,6 +73,9 @@ class JobMatcher:
             result.ai = {"used": False, "reason": f"AI failed: {exc}"}
             return
 
+        self._apply_understanding(result, u)
+
+    def _apply_understanding(self, result: MatchResult, u: JobUnderstanding) -> None:
         info = {"used": True, **u.model_dump()}
         result.ai = info
         rules_ratio = result.frontend_ratio  # what the description itself shows, before the model's opinion
@@ -139,3 +144,25 @@ class JobMatcher:
                 "ELIGIBILITY_REVIEW" if not eligible else "READY" if ready else "NO_ADEQUATE_RESUME",
             "application_ready": bool(eligible and ready),
             "submission_authorized": False}
+
+def preparation_match(matcher: JobMatcher, stored_job, job: JobInput) -> MatchResult:
+    """Recheck current rules and reuse verified matching inputs without repeating inference."""
+    result = matcher.evaluate_rules_only(job)
+    cached = getattr(stored_job, "match_details", None) or {}
+    ai = cached.get("ai") or {}
+    if ai.get("used") is not True or result.blockers:
+        return result
+    saved = cached.get("revisions") or {}
+    # Discovery fingerprints the persisted ORM row; dashboard reevaluation fingerprints JobInput.
+    expected = result.revisions
+    if any(saved.get(key) != value for key, value in expected.items() if key != "jd"):
+        return result
+    if saved.get("jd") != expected["jd"] and saved.get("jd") != revisions(matcher.profile, stored_job)["jd"]:
+        return result
+    try:
+        understanding = JobUnderstanding.model_validate(ai)
+    except ValidationError:
+        return result
+    matcher._apply_understanding(result, understanding)
+    matcher._attach_resume(result, job)
+    return result

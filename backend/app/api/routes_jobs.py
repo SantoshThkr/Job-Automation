@@ -15,7 +15,7 @@ from app.api.serializers import job_detail, job_summary, recency_dict
 from app.db import get_db
 from app.engine.recorder import add_event, save_match, set_status
 from app.matching.analyzer import JobInput
-from app.matching.matcher import JobMatcher
+from app.matching.matcher import JobMatcher, preparation_match
 from app.matching.rules import decision_reason
 from app.models import AgentState, Application, Decision, Job, JobStatus, utcnow
 from app.profile import get_profile
@@ -238,7 +238,10 @@ async def reevaluate(job_id: JobId, request: Request, use_ai: bool = False,
     result = await matcher.evaluate(JobInput(title=job.title, description=job.description, company=job.company,
                                              location=job.location, experience_text=job.experience_text,
                                              salary_text=job.salary_text, skills=job.skills or []), use_ai=use_ai)
-    save_match(db, job, result.to_dict())
+    details = result.to_dict()
+    if identity := (job.match_details or {}).get("discovery_identity"):
+        details["discovery_identity"] = identity
+    save_match(db, job, details)
     from app.engine.reconsider import _yours
 
     manual_skip = job.status == JobStatus.SKIPPED and _yours(job)
@@ -271,7 +274,7 @@ def download_handoff_resume(job_id: JobId, db: Session = Depends(get_db)):
     job=db.get(Job,job_id)
     if job is None:raise HTTPException(404,"Job not found")
     profile=get_profile()
-    result=JobMatcher(profile,None).evaluate_rules_only(JobInput(job.title,job.description or "",company=job.company,
+    result=preparation_match(JobMatcher(profile,None),job,JobInput(job.title,job.description or "",company=job.company,
         location=job.location or "",skills=job.skills or [],experience_text=job.experience_text or "",salary_text=job.salary_text or ""))
     if result.decision!="APPLY" or not result.resume_adequacy.get("application_ready"):
         raise HTTPException(409,"No adequate approved document for the current eligibility decision")

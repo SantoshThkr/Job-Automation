@@ -9,7 +9,7 @@ from app.answers.question_bank import QuestionContext
 from app.diagnostics.evidence import readonly_memory
 from app.engine.workflow import authorization_reason
 from app.matching.analyzer import JobInput
-from app.matching.matcher import JobMatcher
+from app.matching.matcher import JobMatcher, preparation_match
 from app.matching.posting import listing_closed, posted_of, posting_conflict, verdict
 from app.models import JobStatus
 from app.portals.discovery import discovery_duplicate
@@ -45,7 +45,7 @@ def history_hold(db, job):
 async def handoff(db, job, profile, window):
     inp = JobInput(job.title, job.description or '', company=job.company, location=job.location or '',
                    experience_text=job.experience_text or '', salary_text=job.salary_text or '', skills=job.skills or [])
-    match = JobMatcher(profile, None).evaluate_rules_only(inp).to_dict()
+    match = preparation_match(JobMatcher(profile, None), job, inp).to_dict()
     resume = None
     resume_error = ''
     if match.get('resume_adequacy', {}).get('application_ready'):

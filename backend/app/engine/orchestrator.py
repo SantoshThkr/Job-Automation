@@ -663,6 +663,11 @@ class Orchestrator:
             self._event(None, "portal_unknown", f"No adapter for portal '{portal}'", level="warning")
             return
         assert self.profile is not None
+        reason = authorization_reason(get_profile_store().load(), adapter.base_url)
+        if reason:
+            self._discovery_done.add(portal)
+            self._event(None, "workflow_hold", f"{adapter.display_name} discovery: {reason}", portal=portal)
+            return
         self.control.activity(f"{adapter.display_name}: checking login")
         self.control.live(job_id=None, step=f"Checking {adapter.display_name} login", phase="discovering")
         await adapter.ensure_logged_in(DBHumanGate(self.control))

@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from app.engine.recorder import add_event, set_status
 from app.matching.analyzer import JobInput
-from app.matching.matcher import JobMatcher
+from app.matching.matcher import JobMatcher, preparation_match
 from app.models import ApplicationEvent, JobStatus
 from app.resumes import get_resume
 
@@ -66,7 +66,7 @@ def prepare(job, profile):
             valid = False
         if not valid:
             return Preparation("Resume readiness failure: previous selected approved file is missing or changed")
-    result = JobMatcher(profile, None).evaluate_rules_only(
+    result = preparation_match(JobMatcher(profile, None), job,
         JobInput(
             title=job.title,
             description=job.description or "",
