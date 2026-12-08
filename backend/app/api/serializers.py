@@ -20,7 +20,7 @@ def screenshot_url(path: str | None) -> str | None:
 
 def posting_fields(job: Job, window=None) -> dict[str, Any]:
     """When the job was posted (never when it was found), how old it is, and what the job-recency window says."""
-    from app.matching.posting import age_days, describe, listing_closed, posted_of, utcnow, verdict
+    from app.matching.posting import age_days, describe, listing_closed, posted_of, posting_conflict, utcnow, verdict
 
     posted = posted_of(job)
     now = utcnow()
@@ -32,6 +32,8 @@ def posting_fields(job: Job, window=None) -> dict[str, Any]:
         "posted_open_ended": bool(posted.open_ended) if posted else False,
         "posted_source": posted.source if posted else "",
         "closed_reason": listing_closed(job, now=now),
+        "posting_conflict": posting_conflict(job),
+        "recency_filter_scope": "local_recency_only; no supported portal-side date filter" if job.portal=="instahyre" else "local safety check",
     }
     if window is not None:
         state, why = verdict(posted, window, now=now)
@@ -90,7 +92,7 @@ def application_dict(app: Application | None) -> dict[str, Any] | None:
         "id": app.id, "status": app.status, "mode": app.mode, "apply_target": app.apply_target,
         "ats_platform": app.ats_platform, "resume_id": app.resume_id, "resume_path": app.resume_path,
         "attempts": app.attempts, "last_step": app.last_step, "submit_attempted": app.submit_attempted,
-        "confirmed": app.confirmed, "confirmation_text": app.confirmation_text,
+        "confirmed": app.confirmed, "confirmation_basis": "user_reported" if app.verification_state == "user_reported" else "independently_verified" if app.confirmed else "unverified", "confirmation_text": app.confirmation_text,
         "failure_reason": app.failure_reason, "manual_action_reason": app.manual_action_reason,
         "review_decision": app.review_decision, "final_url": app.final_url, "resume_url": app.resume_url or "",
         "steps": app.steps or 0,
@@ -102,6 +104,8 @@ def application_dict(app: Application | None) -> dict[str, Any] | None:
 def _processing_stage(job: Job) -> tuple[str, str]:
     app = job.application
     status = str(job.status)
+    if app and app.verification_state == "user_reported" and not app.confirmed:
+        return "USER_REPORTED_COMPLETION", "Recorded from your report; no independent confirmation and no retry."
     if app and app.submit_attempted and not app.confirmed and status not in {"APPLIED", "ALREADY_APPLIED"}:
         if app.verification_state == "failed":
             return "SUBMISSION_FAILED", "Inspect the recorded submission failure; no automatic retry."

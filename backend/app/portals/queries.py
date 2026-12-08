@@ -53,7 +53,7 @@ def unrelated_occupation(title):
     relevant = re.search(r"(?:front[ -]?end|react(?:\.?js)?|next\.?js|angular|full[ -]?stack|(?:gen|agentic|application)\s*ai|ai application)[^/]{0,35}(?:developer|engineer)|(?:developer|engineer)[^/]{0,30}(?:front[ -]?end|full[ -]?stack)", title, re.I)
     if relevant:
         return False
-    return bool(re.search(r"\b(?:accountants?|content writers?|graphic designers?|business analysts?|ppc (?:lead|manager|specialist)|research fellows?|spacecraft engineers?|social media managers?|sales executives?)\b", title, re.I))
+    return bool(re.search(r"\b(?:accountants?|content writers?|graphic designers?|business analysts?|ppc (?:lead|manager|specialist)|research fellows?|spacecraft engineers?|social media managers?|sales executives?|customer (?:service|support) representatives?|business development executives?)\b", title, re.I))
 
 
 @dataclass

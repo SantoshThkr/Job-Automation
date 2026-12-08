@@ -180,6 +180,24 @@ def label_spread(text: str) -> int:
     return p.spread_s if p is not None else 0
 
 
+def posting_conflict(job: Any) -> dict[str, Any] | None:
+    """Keep an explicitly stated original date visible alongside portal/repost metadata."""
+    text = getattr(job, "description", "") or ""
+    match = re.search(r"(?:originally posted on|original posting date)\s*:?\s*([^\n]{4,55})", text, re.I)
+    recorded = posted_of(job)
+    stated = parse_date(match[1]) if match else None
+    if not recorded or not stated:
+        return None
+    a, b = posting_bounds(recorded)
+    c, d = posting_bounds(stated)
+    if a <= d and c <= b:
+        return None
+    return {"reason": "Conflicting posting-date evidence: " + match[0] +
+            "; portal metadata states " + recorded.at.isoformat() + ". Verify repost provenance before applying.",
+            "original_date": stated.at.isoformat(), "portal_date": recorded.at.isoformat(),
+            "source_sentence": match[0]}
+
+
 def _precision(spread_s: int) -> str:
     for name, secs in (("year", 365 * 86400), ("month", 30 * 86400), ("week", 7 * 86400), ("day", 86400)):
         if spread_s >= secs:

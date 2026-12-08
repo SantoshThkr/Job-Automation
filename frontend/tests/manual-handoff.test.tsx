@@ -1,0 +1,11 @@
+import { cleanup,fireEvent,render,screen,waitFor } from "@testing-library/react";
+import { afterEach,beforeEach,expect,it,vi } from "vitest";
+const mock=vi.hoisted(()=>({data:null as any,action:vi.fn()}));
+vi.mock("@/lib/api",()=>({api:{manualHandoff:vi.fn(),jobAction:mock.action}}));
+vi.mock("@/lib/hooks",async(importOriginal)=>{const actual=await importOriginal<any>();return {...actual,usePoll:()=>({data:mock.data,error:null,refresh:vi.fn()})};});
+import { ManualHandoff } from "@/components/ManualHandoff";
+afterEach(cleanup);
+beforeEach(()=>{mock.action.mockReset().mockResolvedValue({});mock.data={decision:"APPLY",url:"https://jobs.example.test/1",resume:{id:"frontend",label:"Frontend",filename:"approved.pdf",sha256:"synthetic-hash",download_url:"/api/jobs/1/handoff/resume"},stages:{eligible:true,resume_ready:true,screening_evidence_unavailable:true,manual_application_ready:false,manual_form_review_available:true},permission_blocker:"Platform restriction: no permitted workflow recorded for this origin",history_blocker:"",recency:"in",answers:[],unresolved_questions:[],notice:"Manual review only"};});
+it("offers original URL and selected document without treating permission as matching failure",()=>{render(<ManualHandoff jobId={1}/>);expect(screen.getByRole("link",{name:/Open original job/}).getAttribute("href")).toBe("https://jobs.example.test/1");expect(screen.getByRole("link",{name:/Download selected/}).getAttribute("href")).toBe("/api/jobs/1/handoff/resume");expect(screen.getByText(/Screening evidence unavailable/)).toBeTruthy();expect(screen.getByText(/Automation permission held/)).toBeTruthy();});
+it("requires explicit manual-completion attestation",async()=>{render(<ManualHandoff jobId={1}/>);const record=screen.getByRole("button",{name:/Record user-reported completion/}) as HTMLButtonElement;expect(record.disabled).toBe(true);fireEvent.click(screen.getByRole("checkbox"));fireEvent.click(record);await waitFor(()=>expect(mock.action).toHaveBeenCalledWith(1,"record_manual_completion",{note:""}));});
+it("preserves uncertain-submission holds",()=>{mock.data.history_blocker="Verify the earlier uncertain submission";render(<ManualHandoff jobId={1}/>);fireEvent.click(screen.getByRole("checkbox"));expect((screen.getByRole("button",{name:/Record user-reported completion/})as HTMLButtonElement).disabled).toBe(true);});

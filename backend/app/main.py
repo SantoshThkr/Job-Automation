@@ -13,7 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import routes_agent, routes_jobs, routes_misc, routes_profile
+from app.api import routes_agent, routes_jobs, routes_misc, routes_profile, routes_diagnostics
 from app.config import ConfigError, get_settings
 from app.db import init_db
 from app.logging_config import setup_logging
@@ -78,6 +78,7 @@ def create_app() -> FastAPI:
     app.include_router(routes_profile.router)
     app.include_router(routes_jobs.router)
     app.include_router(routes_agent.router)
+    app.include_router(routes_diagnostics.router)
     return app
 
 

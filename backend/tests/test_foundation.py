@@ -104,6 +104,8 @@ def test_api_job_actions(client):
     assert r.status_code == 200 and r.json()["status"] == "QUEUED"
     r = client.post(f"/api/jobs/{job_id}/action", json={"action": "mark_applied", "note": "Applied on phone"})
     assert r.json()["status"] == "APPLIED"
+    assert r.json()["application"]["confirmed"] is False
+    assert r.json()["application"]["workflow_state"] == "USER_REPORTED_COMPLETION"
     assert client.get("/api/stats").json()["today_applications"] == 1
     assert client.post(f"/api/jobs/{job_id}/action", json={"action": "approve"}).status_code == 409
     listing = client.get("/api/jobs", params={"status": "APPLIED"}).json()

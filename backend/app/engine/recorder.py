@@ -167,7 +167,7 @@ def _jsonable(d: dict) -> dict:
 def start_application(s: Session, job: Job, mode: AgentMode | str, *, resume_id: str | None,
                       resume_path: str | None, target: str = "portal") -> Application:
     app = job.application
-    if app is not None and (app.confirmed or app.submit_attempted):
+    if app is not None and (app.confirmed or app.submit_attempted or app.verification_state == "user_reported"):
         raise ValueError("An existing confirmed or uncertain submission cannot be restarted")
     if app is not None and app.attempts:
         add_event(s, job.id, "application_attempt_archived", "Preserved previous attempt before preparation",

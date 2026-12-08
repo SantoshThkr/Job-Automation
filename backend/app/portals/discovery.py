@@ -101,6 +101,24 @@ class PageProgress:
         self.stale = 0
         self.seen = set()
         self.limit = query.extra.get("repeat_pages_before_stop", 2)
+        self.card_counts = {"useful_cards": 0, "excluded_occupation_cards": 0, "excluded_age_cards": 0}
+
+    def count_card(self, job):
+        """Keep all sightings, but only plausible cards consume the useful-result budget."""
+        from app.portals.queries import unrelated_occupation
+        from app.matching.posting import Window, parse_label, posted_of, recency_state
+
+        key = "useful_cards"
+        if unrelated_occupation(job.title):
+            key = "excluded_occupation_cards"
+        elif self.query.posted_within_days:
+            now = utcnow()
+            posted = posted_of(job) or parse_label(job.posted_text or "", seen=now)
+            if posted and recency_state(posted, Window(days=self.query.posted_within_days), now=now) == "out":
+                key = "excluded_age_cards"
+        self.card_counts[key] += 1
+        self.query.extra.setdefault("metrics", {}).update(self.card_counts)
+        return self.card_counts["useful_cards"]
 
     def page(self, ids):
         ids = set(ids)
@@ -193,6 +211,7 @@ def discovery_duplicate(session, job, *, include_queued=True):
                 ),
                 Job.application.has(Application.submit_attempted.is_(True)),
                 Job.application.has(Application.confirmed.is_(True)),
+                Job.application.has(Application.verification_state == "user_reported"),
             ),
         )
         .order_by(case((or_(*strong), 0), else_=1) if strong else Job.id.desc(), Job.updated_at.desc())

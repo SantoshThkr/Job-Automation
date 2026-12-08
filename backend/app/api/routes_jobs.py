@@ -129,6 +129,8 @@ def job_action(job_id: JobId, body: JobAction, db: Session = Depends(get_db)) ->
         raise HTTPException(404, "Job not found")
     action = body.action.lower()
     app = job.application
+    if app and app.verification_state=="user_reported" and action in {"approve","retry","reset"}:
+        raise HTTPException(409,"Manual completion is already recorded; another application cannot be queued")
     if action == "approve":
         if job.status in {JobStatus.APPLIED, JobStatus.ALREADY_APPLIED}:
             raise HTTPException(409, "Already applied")
@@ -157,18 +159,26 @@ def job_action(job_id: JobId, body: JobAction, db: Session = Depends(get_db)) ->
                 app.final_url = ""
         set_status(db, job, JobStatus.QUEUED, "Queued for retry")
         add_event(db, job.id, "user_retry", "You queued this job for another attempt")
-    elif action == "mark_applied":
+    elif action in {"mark_applied", "record_manual_completion"}:
+        from app.engine.manual_handoff import history_hold
+        if app and app.verification_state == "user_reported" and job.status == JobStatus.APPLIED:
+            return job_detail(job)  # idempotent report, not a second application
+        hold = history_hold(db, job)
+        if hold:
+            raise HTTPException(409, hold)
         if app is None:
             app = Application(job_id=job.id, mode="manual", apply_target="manual")
             db.add(app)
             job.application = app
         app.status = JobStatus.APPLIED
-        app.confirmed = True
-        app.confirmation_text = body.note or "Marked as applied by you"
+        app.verification_state = "user_reported"
+        app.confirmation_text = body.note or "Completion reported by you; not independently verified"
         app.applied_at = app.applied_at or utcnow()
         app.finished_at = utcnow()
-        set_status(db, job, JobStatus.APPLIED, "Marked as applied by you")
-        add_event(db, job.id, "user_marked_applied", "You marked this job as applied")
+        set_status(db, job, JobStatus.APPLIED, "Manual completion reported by you; not independently verified")
+        add_event(db, job.id, "user_marked_applied", "You reported a manually completed application",
+                  application_id=app.id, data={"confirmation_basis": "user_reported", "independently_verified": False,
+                                              "submitted_by_system": False})
     elif action == "verify":
         if app is None or not app.submit_attempted:
             raise HTTPException(409, "Nothing was submitted for this job - there is nothing to verify")
@@ -243,3 +253,30 @@ async def reevaluate(job_id: JobId, request: Request, use_ai: bool = False,
     add_event(db, job.id, "reevaluated", f"Re-evaluated: {result.decision} ({result.score})")
     db.flush()
     return job_detail(job)
+
+
+@router.get("/{job_id}/handoff")
+async def manual_handoff(job_id: JobId, db: Session = Depends(get_db)):
+    from app.engine.manual_handoff import handoff
+    from app.engine.recency import current_window
+    job=db.get(Job,job_id)
+    if job is None:raise HTTPException(404,"Job not found")
+    return await handoff(db,job,get_profile(),current_window())
+
+
+@router.get("/{job_id}/handoff/resume")
+def download_handoff_resume(job_id: JobId, db: Session = Depends(get_db)):
+    from fastapi.responses import Response
+    from app.engine.manual_handoff import approved_bytes
+    job=db.get(Job,job_id)
+    if job is None:raise HTTPException(404,"Job not found")
+    profile=get_profile()
+    result=JobMatcher(profile,None).evaluate_rules_only(JobInput(job.title,job.description or "",company=job.company,
+        location=job.location or "",skills=job.skills or [],experience_text=job.experience_text or "",salary_text=job.salary_text or ""))
+    if result.decision!="APPLY" or not result.resume_adequacy.get("application_ready"):
+        raise HTTPException(409,"No adequate approved document for the current eligibility decision")
+    try:entry,content=approved_bytes(profile,result.resume_id)
+    except (ValueError,OSError)as exc:raise HTTPException(409,str(exc))from None
+    filename="resume-"+entry.id+".pdf"
+    return Response(content,media_type="application/pdf",headers={"Content-Disposition":f'attachment; filename="{filename}"',
+        "Cache-Control":"no-store","X-Resume-SHA256":entry.approved_sha256})

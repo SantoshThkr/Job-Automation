@@ -135,8 +135,8 @@ class InstahyreAdapter(PortalAdapter):
         # The numbered control changes the results in place without changing the URL. Collect the
         # bounded search batch first, since the consumer navigates to each job as soon as it is yielded.
         from app.portals.discovery import PageProgress
+        query.extra.setdefault("metrics",{}).update(date_filter_scope="local_recency_only", requested_local_days=query.posted_within_days, portal_date_filter_applied=False)
         progress = PageProgress(query)
-        from app.portals.queries import unrelated_occupation
         useful = 0
         jobs: dict[str, JobPosting] = {}
         await self.engine.goto(self.search_url(query))
@@ -156,8 +156,7 @@ class InstahyreAdapter(PortalAdapter):
                     query.repeat_sightings += 1
                     continue
                 jobs[job.external_id] = job
-                useful += int(not unrelated_occupation(job.title))
-                query.extra.setdefault("metrics", {}).update(useful_cards=useful, excluded_occupation_cards=len(jobs)-useful)
+                useful = progress.count_card(job)
                 if useful >= query.max_jobs or len(jobs) >= query.max_jobs * 3:
                     break
             if not progress.page(jobs) or useful >= query.max_jobs or len(jobs) >= query.max_jobs * 3 or page_no >= query.max_pages:

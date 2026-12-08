@@ -26,6 +26,10 @@ _NAMED = {
     "GCP": r"\bGCP\b|\bGoogle\s+Cloud(?:\s+Platform)?\b",
     "Distributed systems": r"\bdistributed\s+systems?\b",
     "Claude Code": r"\bClaude Code\b",
+    "BI tool": r"\b(?:BI|business intelligence) tool\b",
+    "SharePoint": r"\bSharePoint(?: Online)?\b",
+    "SPFx": r"\bSPFx\b|SharePoint Framework",
+    "AEM": r"\bAEM(?:aaCS)?\b|Adobe Experience Manager",
     "MCP": r"\bMCP\b|Model Context Protocol",
     "Cursor": r"\bCursor(?: AI)?\b",
     "GitHub Copilot": r"\bGitHub Copilot\b",
@@ -60,15 +64,15 @@ _NAMED = {
     "Spryker": r"\bSpryker\b",
     "Team leadership": r"(?:previous|prior|proven|experience (?:in|with)).{0,35}(?:team lead|leadership|mentoring)|experience leading (?:technical initiatives|engineering teams)",
 }
-_REQUIRED = r"Technical and Professional Requirements|Technical skillsets|Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have (?:Technical )?Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking (?:For|to Hire)|What Should You Bring Along|What You.?ll Need|Requirements"
-_OPTIONAL = r"Preferred candidate profile|Additional\s*/\s*Good to Have|Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Have(?: Skills)?|Good[ -]to[ -]Have(?: Skills)?|Bonus Points(?: If You)?|Desirable Skills|Additional skills preferred"
+_REQUIRED = r"Must[ -]Haves?|Mandatory Requirements|Qualification, Competencies Experience|What we look for|Technical and Professional Requirements|Technical skillsets|Mandatory Technical Skills|Mandatory AI Skills|Core Technical Skills|Experience\s*(?:&|and)\s*Qualifications|Requirements Qualifications|Qualifications for the role|Key Skills|Primary Skills|Minimum Qualifications|Required Skills\s*(?:&|and)?\s*Qualifications|Required Technical Skills|Required Qualifications|Required Skills|Mandatory Skills|Must[ -]Have (?:Technical )?Skills(?:\s*\(Primary\))?|Must[ -]Have Qualifications|Requirements added by the job poster|Skill Requirements|Qualifications|All About You|What You.?ll Bring|What We.?re Looking (?:For|to Hire)|What Should You Bring Along|What You.?ll Need|Requirements"
+_OPTIONAL = r"Preferred candidate profile|Preferred\s*/\s*Advantage|Strong preference|Preferred / Advantage|Additional\s*/\s*Good to Have|Optional Skills|Optional Tools|Secondary Skills|Recommended Qualifications|Preferred Qualifications|Preferred Skills|Preferred exposure|Nice[ -]to[ -]Haves?(?: Skills)?|Good[ -]to[ -]Haves?(?: Skills)?|Bonus(?: Points(?: If You)?)?|Desirable Skills|Additional skills preferred"
 _DUTIES = (
-    r"Key Responsibilities|Responsibilities|What You.?ll Be Doing|What you will do|Your Impact|Your Role\s*&\s*Impact"
+    r"Roles?\s*(?:&|and)\s*responsibilities|Day[ -]To[ -]Day Responsibilities|Key Responsibilities|Responsibilities|What You.?ll Be Doing|What you will do|Your Impact|Your Role\s*&\s*Impact"
 )
 _OTHER = r"Perks and benefits|Role Summary|Detailed JD|Company Description|About the Company|About Us|Benefits|What We Offer|Required Details|How to Apply|Education Qualification"
 _HEADERS = re.compile(r"\b(" + _OPTIONAL + "|" + _REQUIRED + "|" + _DUTIES + "|" + _OTHER + r")\s*:?\s*", re.IGNORECASE)
 _OPTIONAL_CUE = re.compile(
-    r"\boptional\b|\bpreferred\b|nice.to.have|good.to.have|\bbonus\b|desirable|beneficial|advantage|\ba plus\b|willingness to learn|willing to learn",
+    r"\bnot (?:strictly )?(?:required|mandatory|essential)\b|\boptional\b|\bpreferred\b|nice.to.have|good.to.have|\bbonus\b|desirable|beneficial|advantage|\ba plus\b|willingness to learn|willing to learn",
     re.IGNORECASE,
 )
 _MUST = re.compile(
@@ -85,7 +89,7 @@ _FRONT = re.compile(
 )
 _BACK = re.compile(r"back[ -]?end|server[ -]?side|\bAPIs?\b|microservices|BFF\b|database architecture", re.IGNORECASE)
 _AI_WORK = re.compile(
-    r"(?:build|develop|implement|integrat|design)\w*[^.;\n]{0,90}(?:\bLLMs?\b|\bRAG\b|AI agents?|multi.agent|agentic|AI.powered (?:features|interfaces|applications|user experiences)|AI.driven chat)",
+    r"(?:build|develop|implement|integrat|design|connect)\w*[^.;\n]{0,90}(?:\bLLMs?\b|\bRAG\b|AI agents?|multi.agent|agentic|AI (?:features|applications)|AI.powered (?:features|interfaces|applications|user experiences)|AI.driven chat)",
     re.IGNORECASE,
 )
 _NON_ENGINEERING = re.compile(
@@ -100,6 +104,8 @@ class Obligation:
     paths: list[list[str]]
     strength: str
     evidence: str
+    usage_scope: str = ""
+    implementation: bool = False
 
     @property
     def skills(self):
@@ -170,7 +176,10 @@ def clauses(text: str):
         lambda m: "Requirements:" if m[1].lower() in {"mandatory", "required"} else "Preferred Skills:",
         text,
     )
+    text=re.sub(r"(?im)^(\s*(?:Must[ -]Haves?|Required Skills|Requirements))\s*\([^)]*\)\s*:?\s*$",r"\1:\n",text)
     # Generic words like "requirements" inside a sentence are not section boundaries.
+    text = re.sub(r"(?im)^([ \t]*)(optional|required|mandatory)(?:[ \t]*:|[ \t]*(?=$))",
+                  lambda m: "Optional Skills:" if m[2].lower() == "optional" else "Required Skills:", text)
     heading_pattern = f"{_OPTIONAL}|{_REQUIRED}|{_DUTIES}|{_OTHER}"
     text = re.sub(
         r"(?im)^[ \t*#]*(" + heading_pattern + r")[ \t]*:?[ \t]*(?=\n|$)", lambda m: "\n@@" + m[1] + "\n", text
@@ -184,11 +193,15 @@ def clauses(text: str):
         ),
         text,
     )
+    text = re.sub(r"(?i)\b(required|mandatory|optional)(?:[ \t]*,[ \t]*(?:but[ \t]+)?|[ \t]+but[ \t]+)(?=[^;\n]{1,100}\b(?:required|mandatory|optional)\b)", r"\1; ", text)
+    text = re.sub(r"(?i),\s*(?:but\s+)?(?=(?:familiarity with|exposure to)\b)", "; ", text)
     section = "context"
     for line in re.split(r"\n|;|(?<=[.!?])\s+(?=[A-Z•●])", text):
         line = re.sub(r"\s+", " ", line).strip(" \t•●*-").lstrip("#").strip()
         if not line:
             continue
+        if re.search(r"beneficial but not required|one or more of the following is beneficial",line,re.I):
+            section="preferred"
         if line.startswith("@@"):
             heading = line[2:]
             section = (
@@ -201,6 +214,11 @@ def clauses(text: str):
                 else "context"
             )
             continue
+        optional_parentheses=list(re.finditer(r"\(([^()]{1,80}\b(?:preferred|optional|good to have))\)",line,re.I))
+        for item in optional_parentheses:
+            yield item[1], "preferred", section
+        for item in reversed(optional_parentheses):
+            line=line[:item.start()]+line[item.end():]
         preference = re.search(r",\s*(?:preferably|ideally)\s+", line, re.I)
         if preference:
             prefix = line[:preference.start()]
@@ -432,9 +450,12 @@ def experience_requirements(text: str, strength: str):
             axis = "overall"  # explicit alternative; this does not prove AI production ownership
         elif re.search(r"overall|total|professional software", lower):
             axis = "overall"
+        elif re.search(r"building integrations (?:against|with|using) (?:REST )?APIs?",scope,re.I):
+            axis = "activity:REST API integrations"
         elif re.search(r"distributed systems?", lower):
             axis = "distributed_systems"
-        elif re.search(r"full[ -]?stack|front[ -]?end\s+(?:and|&)\s+back[ -]?end", lower):
+        elif (re.search(r"full[ -]?stack|front[ -]?end\s+(?:and|&)\s+back[ -]?end", lower)
+              or re.search(r"full[ -]?stack (?:development )?experience\s*:\s*$", before, re.I)):
             axis = "fullstack"
         elif (
             (specific := re.search(r"(?:experience\s+)?(?:in|with|using)\s+", scope, re.IGNORECASE))
@@ -480,10 +501,20 @@ def experience_requirements(text: str, strength: str):
             elif re.search(r"years?\s*(?:in|with|of|using)?\s*$", before, re.IGNORECASE):
                 axis = "overall"
         if axis == "fullstack":
-            # A stack-specific full-stack duration cannot be established by a duration on another stack.
-            skills = [
-                s[2] for s in skill_spans(scope) if s[2] in {"Python", "Node.js", "Java", ".NET", "Django", "FastAPI"}
-            ]
+            # A generic role duration does not apply to a following stack list. Preserve a
+            # tenure qualification explicitly bound to a stack ("development using Python").
+            bound = re.search(
+                r"full[ -]?stack(?: development| engineering| developer| engineer| applications?)?(?: experience)?\s+(?:using|in|with)\s+",
+                scope, re.I)
+            platforms = {"Python", "Node.js", "Java", ".NET", "Django", "FastAPI"}
+            if bound:
+                stack = re.split(r"[,;(]|\b(?:including|such as|for example)\b", scope[bound.end():], 1, flags=re.I)[0]
+                named = skill_spans(stack)
+                if named and named[0][0] == 0:
+                    skills = [s[2] for s in named if s[2] in platforms]
+            else:
+                skills = [name for _, end, name in skill_spans(scope) if name in platforms
+                          and re.match(r"\s+full[ -]?stack\b", scope[end:], re.I)]
         if axis == "skill":
             # General framework tenure never establishes tenure on a particular major version.
             topics = precise_topics(scope)
@@ -597,8 +628,18 @@ def analyze_requirements(job) -> Requirements:
             for ob in _obligations(obligation_text, strength):
                 key = (tuple(tuple(p) for p in ob.paths), ob.strength, ob.evidence)
                 if key not in seen:
+                    if re.search(r"used in production|in production systems|production.level.*hands.on",text,re.I) and ("BI tool" in ob.skills or "BI tool" not in {v[2] for v in skill_spans(text)}):
+                        ob.usage_scope="production"
+                    ob.implementation=bool(is_duty and action and strength!="preferred"
+                        and re.search(r"\b(?:build|develop|implement|maintain)\w*(?:\s+and\s+(?:integrate|develop|implement|maintain))?\s+(?:(?:scalable|secure|reliable|new|modern|enterprise)\s+){0,3}(?:back[ -]?end\s+(?:services|APIs|applications)|server[ -]?side\s+(?:services|APIs|applications)|(?:REST(?:ful)?\s+)?APIs)\b[^.]{0,60}\b(?:using|in|with)\s",text,re.I)
+                        and not re.search(r"optional|exposure|familiarity|learn|where relevant",text,re.I))
                     out.obligations.append(ob)
                     seen.add(key)
+        if strength=="required":
+            for conjunct in re.finditer(r"\band\s+((?:at least one|one or more|a valid)[^.;]{2,140})",text,re.I):
+                predicate=conjunct[1].strip()
+                if not skill_spans(predicate):
+                    out.ambiguities.append("Unmapped mandatory conjunct needs verified evidence: "+predicate+" ["+text+"]")
         out.experience.extend(experience_requirements(text, strength))
         if re.search(r"experience|professional software development", text, re.IGNORECASE) and any(
             int(m[1]) > 40 for m in re.finditer(r"\b(\d{2,})\s*(?:years|yrs)\b", text, re.IGNORECASE)
@@ -616,6 +657,8 @@ def analyze_requirements(job) -> Requirements:
         and re.search(r"\bRAG\b|LLM|AI agents?", qualification_text, re.I)
         and re.search(r"Python|FastAPI", qualification_text, re.I)
         and not re.search(r"(?:train|pre.train) (?:foundation|large language) models|ML research", job.description, re.I))
+    if not out.tracks and re.search(r"full[ -]?stack",job.title+"\n"+"\n".join(out.duties),re.I):
+        out.tracks.append("fullstack")
     if ai or qualification_ai:
         out.tracks.append("fullstack_ai")
     if front and back:
@@ -645,16 +688,22 @@ def analyze_requirements(job) -> Requirements:
     ):
         out.tracks.insert(0, "fullstack")
     application_work = re.search(
-        r"(?:build|develop|implement)[^.\n]{0,60}(?:user interface|frontend|web application|REST API|backend service)",
+        r"(?:build|develop|implement)[^.\n]{0,80}(?:user interface|frontend|front.end|software application|web application|REST API|backend service)",
         job.description, re.I)
     unrelated = (re.search(r"SEO account|Search Engine Optimization Manager|fashion model|content creator|modeling portfolio",
                            job.title, re.I) or re.search(r"international BPO|non.calling|back.office|no calling",
                                                        job.description, re.I)) and not application_work
-    infrastructure = (re.search(r"\b(?:IAM|VPC)\b", job.description, re.I)
-                      and re.search(r"provision|infrastructure|CDK", job.description, re.I) and not application_work)
+    infrastructure_text=" ".join(text for text,strength,_ in parsed_clauses if strength in {"required","duty"})
+    infrastructure = (re.search(r"\b(?:IAM|VPC)\b", infrastructure_text, re.I)
+                      and re.search(r"provision|infrastructure|CDK", infrastructure_text, re.I) and not application_work)
     out.non_engineering = bool(unrelated or infrastructure or (_NON_ENGINEERING.search(job.description) and not (front or back or ai)))
     required_core = {s for ob in out.obligations if ob.strength == "required" for s in ob.skills} & CORE_PLATFORMS
     role_platforms = {s[2] for s in skill_spans(job.title)}
+    declared_stack=re.search(r"\b(Java|Python|Node\.?js|\.NET) Full[ -]?Stack (?:Developer|Engineer)\b",job.description[:1000],re.I)
+    if declared_stack:role_platforms.update(s[2] for s in skill_spans(declared_stack[0]))
+    for text,strength,_ in parsed_clauses:
+        if strength=="required" and re.match(r"(?:Java|Python|Node\.?js|\.NET)\b",text,re.I) and re.search(r"production.level.*hands.on",text,re.I):
+            role_platforms.update(s[2] for s in skill_spans(text))
     # A core-role mismatch needs a named primary stack, not absence of an arbitrary CV keyword.
     if re.search(r"(?:expertise|proficiency|proficient|expert)\s+(?:in|with)\b", job.description[:600], re.IGNORECASE):
         role_platforms.update(s[2] for s in skill_spans(job.description[:600]))
@@ -739,8 +788,8 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
 
         def supported(skill, capabilities=capabilities):
             ordinary = skill in mine or any(path <= mine for path in capabilities.get(skill, []))
-            production_required = ob.strength == "required" and re.search(
-                r"(?:sustained|proven|extensive) production experience|experience[^.;]{0,80}in production systems", ob.evidence, re.I)
+            production_required = ob.usage_scope == "production" or (ob.strength == "required" and re.search(
+                r"(?:sustained|proven|extensive) production experience|experience[^.;]{0,80}in production systems", ob.evidence, re.I))
             if not ordinary or not production_required:
                 return ordinary
             from app.candidate import CandidateEvidence
@@ -757,12 +806,12 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
             classification="documented"
             if satisfied
             else "preferred_or_context"
-            if ob.strength != "required"
+            if ob.strength != "required" and not ob.implementation
             else "missing_evidence",
             exact_skill_evidence=any(all(skill in mine for skill in path) for path in ob.paths),
         )
         checks.append(check)
-        if satisfied or ob.strength != "required":
+        if satisfied or (ob.strength != "required" and not ob.implementation):
             continue
         transfer = _transferable_support(ob, mine, evidence)
         if transfer:
@@ -773,7 +822,7 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
             continue
         missing = ob.skills - mine
         text = " / ".join(" + ".join(p) for p in ob.paths)
-        production_scope = bool(re.search(
+        production_scope = ob.usage_scope=="production" or bool(re.search(
             r"(?:sustained|proven|extensive) production experience|experience[^.;]{0,80}in production systems", ob.evidence, re.I))
         message = ("Required production scope not documented: " if production_scope else "Required capability not documented: ") + f"{text} [{ob.evidence}]"
         # A broad stack summary cannot silently override a detailed, explicit alternative.
@@ -820,6 +869,10 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
             degrees = " ".join(e.degree for e in profile.professional.education)
             if not re.search(r"bachelor of engineering|\bB\.E\.?\b|(?-i:\bBE\b)|\bB\.?Tech", degrees, re.IGNORECASE):
                 (blockers if degrees else flags).append("Mandatory engineering degree is not documented: " + text)
+        elif engineering and strength=="required" and not re.search(r"equivalent|MCA|BCA",text,re.I):
+            degrees=" ".join(e.degree for e in profile.professional.education)
+            if not re.search(r"B\.?Tech|B\.E\.?\b|bachelor of engineering",degrees,re.I):
+                flags.append("Ambiguous engineering-degree/equivalence requirement: "+text)
     if requirements.non_engineering:
         blockers.append("Description assigns non-engineering duties outside frontend/full-stack/AI engineering")
     return list(dict.fromkeys(blockers)), list(dict.fromkeys(flags)), checks
@@ -889,6 +942,10 @@ def evaluate_experience(requirements, profile):
             keys = [key for key in keys if key not in options] + [best]
         for key in keys:
             known = ranges.get(key)
+            if key.startswith("activity:"):
+                from app.candidate import CandidateEvidence
+                duration=CandidateEvidence(profile).duration(key.removeprefix("activity:"))
+                known=(duration.minimum,duration.maximum,duration.source) if duration else None
             scoped = (
                 "administration"
                 if re.search(r"administration|administering|infrastructure ownership", req.evidence, re.IGNORECASE)

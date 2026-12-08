@@ -37,10 +37,14 @@ export default function DashboardPage() {
   const agent = usePoll(api.agent, 3000);
   const active = agent.data?.alive ?? true;
   const stats = usePoll(api.stats, active ? 4000 : 30000);
-  const events = usePoll((signal) => api.events(30, signal), active ? 4000 : 30000);
+  const manual = usePoll(api.diagnosticActivity, 3000);
+  const [stream, setStream] = useState("matching");
   const profile = usePoll(api.profile, active ? 15000 : 30000);
   const recent = usePoll((signal) => api.jobs({ applications_only: true, sort: "updated", page_size: 8 }, signal), active ? 5000 : 30000);
   const runs = usePoll((signal) => api.runs(8, signal), active ? 10000 : 30000);
+  const runId = agent.data?.alive && agent.data.run_id || runs.data?.[0]?.id;
+  const events = usePoll(signal => runId ? api.runEvents(runId, stream, signal) : Promise.resolve([]),
+    active ? 2000 : 30000, [runId, stream]);
   const [openRun, setOpenRun] = useState<number | null>(null);
 
   const refreshAll = () => {
@@ -76,6 +80,44 @@ export default function DashboardPage() {
 
       <GateBanner agent={agent.data} onChange={refreshAll} />
 
+      <div className="card">
+        <div className="spread"><h2>Execution activity</h2><Link href="/diagnostics">Open manual listing intake →</Link></div>
+        <p>{agent.data?.alive ? <strong>Worker running · {agent.data.current_step || agent.data.current_activity}</strong>
+          : agent.data ? <strong>Worker stopped</strong> : "Loading worker state…"}
+          {agent.data?.worker_spawning_enabled === false && " · Worker startup disabled in this runtime"}
+        </p>
+        {manual.error && <p role="alert">{manual.error}</p>}
+        {manual.data && <div className="small">
+          <strong>Manual intake · {manual.data.status}</strong> · {manual.data.fresh} fresh · {manual.data.historical} historical · {manual.data.ai_calls} AI calls
+          {["RUNNING","WAITING_FOR_SOURCE","PAUSED","RESOURCE_PAUSED"].includes(manual.data.status) &&
+            <p>{manual.data.current?.stage} · {manual.data.current?.portal} {manual.data.current?.title} · {manual.data.pending} queued
+              {manual.data.status !== "RUNNING" && " · " + manual.data.blocker}</p>}
+          {manual.data.latest && <details><summary>Last evaluated listing · {manual.data.latest.source} · {manual.data.latest.title}</summary>
+            <p>{manual.data.latest.portal} · {manual.data.latest.decision} · score {manual.data.latest.score} · {manual.data.latest.reason}</p>
+            <p>Resume: {manual.data.latest.resume_id || "None selected"} · Screening: {manual.data.latest.screening_status} · {manual.data.latest.outcome}</p>
+          </details>}
+        </div>}
+        <div className="spread"><h3>{active ? "Worker activity" : "Recorded activity"}{runId ? ` · Run #${runId}` : ""}</h3>
+          <select aria-label="Execution stage" value={stream} onChange={e=>setStream(e.target.value)}>
+            <option value="matching">Matching and exclusions</option><option value="search">Portal searches</option>
+            <option value="workflow">Screening and application workflow</option><option value="ai">AI activity</option>
+          </select></div>
+        {events.error && <p role="alert">{events.error}</p>}
+        <div style={{maxHeight:310,overflowY:"auto"}}><ul className="timeline">
+          {events.data?.map(e=><li key={e.id}>
+            <span className="when" title={fmtDate(e.ts)}>{timeAgo(e.ts)}</span>
+            <div className="small"><strong>{e.job_portal || String(e.data.portal || "")} {e.type.replaceAll("_"," ")}</strong>
+              {e.job_id && <> · <Link href={`/jobs/${e.job_id}`}>{e.job_title || `Job #${e.job_id}`}</Link> {e.job_company}</>}
+              <div>{e.type === "question" ? `Screening · ${e.data.verified ? "verified on form" : "requires verification"}` : e.message}</div>
+              {e.type === "evaluated" && e.data.decision != null && <div>Selected resume: {String(e.data.resume || "None selected")}
+                {" · "}{typeof e.data.ai_used === "boolean" ? `AI ${e.data.ai_used ? "used" : "unused"} · ${e.data.ai_detail || ""}` : "AI usage unrecorded for this event"}</div>}
+              {e.type === "search_done" && <div>{String(e.data.unique ?? "Unknown")} unique · {String(e.data.pages ?? "Unknown")} pages</div>}
+              {e.job_id && (e.type === "workflow_hold" || e.data.decision === "APPLY") &&
+                <Link href={`/jobs/${e.job_id}#manual-application`}>Review manual handoff →</Link>}
+            </div></li>)}
+        </ul></div>
+        {!events.error && !events.loading && !events.data?.length && <p className="muted small">No recorded events for this stage in this run.</p>}
+      </div>
       <p className="small muted">All-time totals. Eligibility does not authorize an application. Workflow holds can overlap.</p>
       {s && <div className="card small">
         <div><strong>Discovery:</strong> Latest run #{s.latest_run_id ?? "—"}: {s.raw_sightings ?? 0} raw sightings · {s.unique_jobs ?? 0} unique jobs. All time: {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
@@ -94,7 +136,7 @@ export default function DashboardPage() {
         ))}
       </div>
 
-      <div className="grid grid-3">
+      <div>
         <div>
           <AgentControls agent={agent.data} onChange={refreshAll} defaultPortals={defaultPortals} />
           <div className="card">
@@ -127,22 +169,7 @@ export default function DashboardPage() {
             {openRun !== null && <RunBreakdown runId={openRun} />}
           </div>
         </div>
-        <div className="card" style={{ maxHeight: 760, overflowY: "auto" }}>
-          <h2>Activity</h2>
-          {!events.data?.length && <div className="empty">Nothing yet - press Start.</div>}
-          <ul className="timeline">
-            {events.data?.map((e) => (
-              <li key={e.id}>
-                <span className="when">{timeAgo(e.ts)}</span>
-                <span className={`small lvl-${e.level}`}>
-                  {e.job_id ? <Link href={`/jobs/${e.job_id}`}>{e.job_company || e.job_title || `Job ${e.job_id}`}</Link> : null}
-                  {e.job_id ? ": " : ""}
-                  {e.message}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
+
       </div>
     </>
   );

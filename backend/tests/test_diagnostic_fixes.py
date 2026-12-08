@@ -206,7 +206,8 @@ def test_ai_company_marketing_is_not_candidate_qualifications():
 
 
 @pytest.mark.parametrize('portal', ['naukri','linkedin','instahyre'])
-async def test_irrelevant_cards_do_not_consume_useful_query_quota(portal, monkeypatch):
+@pytest.mark.parametrize('days', [1,3,7])
+async def test_irrelevant_cards_do_not_consume_useful_query_quota(portal, days, monkeypatch):
     import importlib
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
@@ -217,11 +218,21 @@ async def test_irrelevant_cards_do_not_consume_useful_query_quota(portal, monkey
     engine=SimpleNamespace(page=page,goto=AsyncMock(),wait_for_any=AsyncMock(return_value=('cards',None)),scroll_to_load_all=AsyncMock())
     adapter=getattr(module,{'naukri':'NaukriAdapter','linkedin':'LinkedInAdapter','instahyre':'InstahyreAdapter'}[portal])(engine, 'https://'+portal+'.test')
     monkeypatch.setattr(adapter,'_check_session',AsyncMock() if portal=='naukri' else Mock())
-    monkeypatch.setattr(module,'extract_cards',AsyncMock(return_value=[{'id':'1','title':'Sales Executive'}, {'id':'2','title':'Frontend Developer'}]))
-    monkeypatch.setattr(adapter,'_card_to_job',lambda c:JobPosting(portal,c['id'],'https://example.test/'+c['id'],c['title'],'Synthetic'))
-    query=SearchQuery('React',max_pages=1,max_jobs=1)
+    monkeypatch.setattr(module,'extract_cards',AsyncMock(return_value=[{'id':'1','title':'Sales Executive'}, {'id':'2','title':'Frontend Developer','date':'21 days ago'}, {'id':'3','title':'Frontend Developer','date':'2 hours ago'}]))
+    monkeypatch.setattr(adapter,'_card_to_job',lambda c:JobPosting(portal,c['id'],'https://example.test/'+c['id'],c['title'],'Synthetic',posted_text=c.get('date','')))
+    query=SearchQuery('React',max_pages=1,max_jobs=1,posted_within_days=days)
     found=[j async for j in adapter.search(query)]
-    assert [j.external_id for j in found]==['1','2']
+    assert [j.external_id for j in found]==['1','2','3']
+    from urllib.parse import parse_qs, urlsplit
+    params = parse_qs(urlsplit(engine.goto.await_args.args[0]).query)
+    if portal == 'naukri':
+        assert params['jobAge'] == [str(days)]
+    elif portal == 'linkedin':
+        assert params['f_TPR'] == [f'r{days*86400}']
+    else:
+        assert query.extra['metrics']['portal_date_filter_applied'] is False
+        assert query.extra['metrics']['requested_local_days'] == days
+    assert query.extra['metrics']['excluded_age_cards'] == 1
     assert query.extra['metrics']['useful_cards']==1 and query.extra['metrics']['excluded_occupation_cards']==1
 
 
@@ -282,3 +293,44 @@ def test_management_and_leadership_duration_cannot_borrow_overall_tenure(candida
     r=req('Requirements:\n5+ years in engineering/project management in distributed teams.\n4+ years in technical leadership.')
     assert [e.axis for e in r.experience]==['management','leadership']
     assert all(c['state']=='unknown' for c in evaluate_experience(r,candidate)[2])
+
+
+def test_explicit_optional_experience_keeps_neighboring_requirements():
+    r = req("Required:\nReact.\nOptional:\n.NET experience.\nRequired:\nPython is required but C# experience is not required.")
+    required = {skill for ob in r.obligations if ob.strength == "required" for skill in ob.skills}
+    preferred = {skill for ob in r.obligations if ob.strength == "preferred" for skill in ob.skills}
+    assert required == {"React", "Python"}
+    assert ".NET" in preferred
+
+
+def test_fullstack_duration_scope():
+    for text in ("Full-stack experience: 3 years.",
+                 "3 years of full-stack development (Python, Django).",
+                 "3 years of full-stack development experience, familiarity with Django."):
+        assert [(r.axis, r.skills) for r in req("Requirements: " + text).experience] == [("fullstack", [])]
+    explicit = req("Requirements: 3 years of full-stack experience and 5 years of Django experience.")
+    assert [(r.axis, r.minimum, r.skills) for r in explicit.experience] == [
+        ("fullstack", 3, []), ("skill", 5, ["Django"])]
+    for text in ("3 years of full-stack development using Python.", "3 years of Java full-stack development."):
+        requirement = req("Requirements: " + text).experience[0]
+        assert requirement.skills == (["Java"] if "Java" in text else ["Python"])
+
+
+def test_contract_preference_resolves_arrangement_only(profile):
+    profile.work_preferences.open_to_contract = True
+    base = "Build React web applications and develop Node.js backend APIs using JavaScript and TypeScript."
+    match = lambda term: JobMatcher(profile, None).evaluate_rules_only(JobInput("Full Stack Engineer", base + "\n" + term))
+    for term in ("Freelance role", "Employment type: Contract"):
+        assert not any("Employment terms" in f for f in match(term).flags)
+    assert any("part-time" in f for f in match("Part-time freelance role").flags)
+    profile.work_preferences.open_to_contract = None
+    assert any("contract" in f for f in match("Contract role").flags)
+
+
+@pytest.mark.parametrize("title", ["Customer Service Representative", "Business Development Executive"])
+def test_nonengineering_decision_and_card_filter_agree(profile, title):
+    from app.portals.queries import unrelated_occupation
+    assert unrelated_occupation(title)
+    result = JobMatcher(profile, None).evaluate_rules_only(JobInput(title, "Handle customer calls and renewals."))
+    assert result.decision == "SKIP"
+    assert not unrelated_occupation(title + " / Full Stack Engineer")

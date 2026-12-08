@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.db import session_scope
-from app.matching.posting import Posted, Window, listing_closed, posted_of, verdict, window_from
+from app.matching.posting import Posted, Window, listing_closed, posted_of, posting_conflict, verdict, window_from
 from app.models import AgentState, Decision
 
 
@@ -31,6 +31,9 @@ def adjust(decision: Decision, why: str, job: Any, window: Window) -> tuple[Deci
     state, said = verdict(posted_of(job), window)
     if state == "out":
         return Decision.SKIP, said[0].upper() + said[1:], state
+    conflict = posting_conflict(job)
+    if conflict and not window.all_dates and decision == Decision.APPLY:
+        return Decision.MANUAL_REVIEW, conflict["reason"], "unknown"
     if state == "unknown" and decision == Decision.APPLY:
         return Decision.MANUAL_REVIEW, f"{why} - but {said}" if why else said[0].upper() + said[1:], state
     return decision, why, state
@@ -82,6 +85,9 @@ async def final_check(job: Any, window: Window | list[Window], page: Any, *, unk
     closed = listing_closed(job)
     if closed:
         return f"the job is closed - {closed}"
+    conflict = posting_conflict(job)
+    if conflict and any(not w.all_dates for w in (window if isinstance(window,list) else [window])):
+        return conflict["reason"]
     state, said, _ = strictest(posted, window if isinstance(window, list) else [window])
     if state == "out" or (state == "unknown" and unknown_blocks):
         return said
@@ -92,7 +98,7 @@ async def final_check(job: Any, window: Window | list[Window], page: Any, *, unk
 
 def _fields(job: Any) -> dict:
     keys = ("posted_at", "posted_open_ended", "posted_date_only", "posted_source", "posted_spread_s", "posted_text",
-            "discovered_at", "valid_through")
+            "discovered_at", "valid_through", "description")
     return {k: getattr(job, k, None) for k in keys}
 
 

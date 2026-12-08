@@ -706,7 +706,7 @@ class Orchestrator:
             label = f"{adapter.display_name}: '{keywords}'" + (f" in {location}" if location else "")
             self.control.activity(f"Searching {label}")
             self.control.live(job_id=None, step=f"Searching {label}", phase="discovering")
-            self._event(None, "search", f"Searching {label}")
+            self._event(None, "search", f"Searching {label}", portal=portal, query=keywords, location=location)
             found = fresh = relevant_unique = new_relevant_unique = 0
             new_records_before = self.stats["new_jobs"]
             try:
@@ -942,7 +942,9 @@ class Orchestrator:
             add_event(s, job.id, "evaluated", f"{decision.value} (score {result.score}): {why}"[:1000],
                       run_id=self.run_id, data={"score": result.score, "decision": decision.value,
                                                 "age": age_state, "match_decision": result.decision,
-                                                "resume": result.resume_id, "priority": result.priority})
+                                                "resume": detail["resume_id"], "priority": result.priority,
+                                                "ai_used": (result.ai or {}).get("used"),
+                                                "ai_detail": (result.ai or {}).get("effect") or (result.ai or {}).get("reason")})
             if decision == Decision.SKIP:
                 set_status(s, job, JobStatus.SKIPPED, why or "Not relevant")
                 self.stats["skipped"] += 1

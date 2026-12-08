@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useState } from "react";
+import { ManualHandoff } from "@/components/ManualHandoff";
 import { AnswerForm } from "@/components/AnswerForm";
 import { GateBanner } from "@/components/GateBanner";
 import { DecisionBadge, Score, StatusBadge } from "@/components/StatusBadge";
@@ -32,7 +33,7 @@ export default function JobDetailPage() {
 
   const app = j.application;
   const act = (action: string, extra: Record<string, unknown> = {}) => async () => {
-    if (action === "mark_applied" && !window.confirm("Mark this job as applied (you applied yourself)?")) return;
+    if (action === "mark_applied" && !window.confirm("Record your report of manual completion? This is not independently verified confirmation.")) return;
     if (action === "retry" && app?.submit_attempted) return;
     await run(() => api.jobAction(j.id, action, extra));
     job.refresh();
@@ -74,7 +75,7 @@ export default function JobDetailPage() {
         <button className="btn primary" disabled={busy || !canApprove} onClick={act("approve")}>Approve (queue to apply)</button>
         <button className="btn" disabled={busy || final || j.status === "SKIPPED"} onClick={act("skip")}>Skip</button>
         <button className="btn" disabled={busy || !canRetry} onClick={act("retry")}>Retry</button>
-        <button className="btn" disabled={busy || j.status === "APPLIED"} onClick={act("mark_applied")}>Mark as applied</button>
+        <button className="btn" disabled={busy || j.status === "APPLIED"} onClick={act("mark_applied")}>Record manual completion</button>
         <span style={{ flex: 1 }} />
         <label className="check small"><input type="checkbox" checked={useAi} onChange={(e) => setUseAi(e.target.checked)} /> use AI</label>
         <button className="btn" disabled={busy} onClick={async () => { await run(() => api.reevaluate(j.id, useAi)); job.refresh(); }}>
@@ -84,6 +85,7 @@ export default function JobDetailPage() {
         {error && <span className="small lvl-error">{error}</span>}
       </div>
 
+      <ManualHandoff jobId={j.id} onRecorded={job.refresh}/>
       <div className="grid grid-2">
         <div>
           <JobInfo j={j} />
@@ -104,7 +106,8 @@ export default function JobDetailPage() {
                 <dt>Applied via</dt><dd>{app.apply_target === "external" ? `Company site (${(app.ats_platform ?? "unknown").replace(/^site:/, "")})` : PORTAL_LABEL[j.portal]}</dd>
                 <dt>Attempts</dt><dd>{app.attempts}{app.steps ? ` · ${app.steps} browser step(s) last time` : ""}</dd>
                 {app.workflow_state && <><dt>Workflow</dt><dd>{app.workflow_state.replaceAll("_", " ").toLowerCase()}</dd></>}
-                <dt>Submitted</dt><dd>{app.submit_attempted ? (app.confirmed ? "Yes - confirmed" : "Submit clicked - not confirmed") : "No"}</dd>
+                <dt>System submit clicked</dt><dd>{app.submit_attempted ? (app.confirmed ? "Yes - confirmed" : "Submit clicked - not confirmed") : "No"}</dd>
+                {app.confirmation_basis==="user_reported" && <><dt>Completion basis</dt><dd>Reported by you · not independently verified</dd></>}
                 {app.applied_at && <><dt>Applied at</dt><dd>{fmtDate(app.applied_at)}</dd></>}
                 {app.confirmation_text && <><dt>Confirmation</dt><dd>{app.confirmation_text}</dd></>}
                 {app.manual_action_reason && <><dt>Manual action</dt><dd className="lvl-warning" style={{ whiteSpace: "pre-wrap" }}>{app.manual_action_reason}</dd></>}
@@ -150,6 +153,7 @@ function JobInfo({ j }: { j: JobDetail }) {
         <dd data-testid="job-posted">
           {j.posted_label || "Unknown - the portal did not show when it was posted"}
           {j.posted_text && j.posted_source !== "page" && <div className="muted small">Listing said &ldquo;{j.posted_text}&rdquo; when found</div>}
+          {j.portal==="instahyre" && <div className="small muted">Posting window enforced locally; no supported Instahyre portal-side date filter.</div>}
           {j.closed_reason && <div className="small lvl-error">Closed: {j.closed_reason}</div>}
           {j.recency && j.recency_reason && (
             <div className={`small ${j.recency === "out" ? "lvl-error" : j.recency === "unknown" ? "lvl-warning" : "muted"}`}>

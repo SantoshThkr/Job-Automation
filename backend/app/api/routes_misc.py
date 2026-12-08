@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -109,12 +110,25 @@ def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.get("/events")
-def recent_events(limit: int = Query(50, ge=1, le=300), db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-    rows = db.scalars(select(ApplicationEvent).options(
-        joinedload(ApplicationEvent.job).load_only(Job.title, Job.company)
-    ).order_by(ApplicationEvent.id.desc()).limit(limit)).all()
+def recent_events(limit: int = Query(50, ge=1, le=300), db: Session = Depends(get_db),
+                  run_id: int | None = Query(None, ge=1),
+                  stream: Literal["search", "matching", "workflow", "ai"] | None = None) -> list[dict[str, Any]]:
+    stmt = select(ApplicationEvent).options(joinedload(ApplicationEvent.job).load_only(Job.title, Job.company, Job.portal))
+    if run_id is not None:
+        stmt = stmt.where(ApplicationEvent.run_id == run_id)
+    if stream == "search":
+        stmt = stmt.where(ApplicationEvent.type.in_(["search", "search_done", "search_plan_done", "limit", "search_failed", "login_required"]))
+    elif stream == "matching":
+        stmt = stmt.where(ApplicationEvent.type.in_(["evaluated", "recency", "expired", "duplicate"]))
+    elif stream == "ai":
+        stmt = stmt.where(or_(ApplicationEvent.type.like("ai%"), ApplicationEvent.data["ai_used"].as_boolean().is_not(None)))
+    elif stream == "workflow":
+        stmt = stmt.where(or_(ApplicationEvent.application_id.is_not(None), ApplicationEvent.type.in_(
+            ["workflow_hold", "queue", "apply_started", "dry_run", "manual_required", "user_reported_completion", "blocked"])))
+    rows = db.scalars(stmt.order_by(ApplicationEvent.id.desc()).limit(limit)).all()
     return [event_dict(e) | {"job_title": e.job.title if e.job else None,
-                             "job_company": e.job.company if e.job else None} for e in rows]
+                             "job_company": e.job.company if e.job else None, "run_id": e.run_id,
+                             "job_portal": e.job.portal if e.job else None} for e in rows]
 
 
 @router.get("/questions/pending")

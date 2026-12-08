@@ -33,6 +33,7 @@ export interface Stats {
 }
 
 export interface AgentState {
+  worker_spawning_enabled?: boolean;
   desired_state: "RUNNING" | "PAUSED" | "STOPPED";
   actual_state: string;
   alive: boolean;
@@ -178,10 +179,13 @@ export interface EventItem {
   screenshot: string | null;
   job_title?: string | null;
   job_company?: string | null;
+  job_portal?: string | null;
+  run_id?: number | null;
 }
 
 export interface Application {
   workflow_state?: string;
+  confirmation_basis?: string;
   hold_category?: string;
   id: number;
   status: string;
@@ -469,7 +473,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 const post = <T>(path: string, body?: unknown) =>
   request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
 
+export const DIAGNOSTIC_UI_REVISION = "manual-live-diagnostic-v1";
+
+export interface DiagnosticSnapshot {
+  run: Record<string, any> | null;
+  events: Record<string, any>[];
+  jobs: Record<string, any>[];
+}
+
 export const api = {
+  diagnosticActivity: (signal?: AbortSignal) => request<Record<string,any> | null>("/api/diagnostics/activity", {signal}),
+  diagnosticState: (signal?: AbortSignal) => request<DiagnosticSnapshot>("/api/diagnostics/state", {signal}),
+  diagnosticRuntime: (signal?: AbortSignal) => request<Record<string, any>>("/api/diagnostics/runtime", {signal}),
+  diagnosticRun131: (signal?: AbortSignal) => request<Record<string, any>>("/api/diagnostics/run131", {signal}),
+  diagnosticControl: (action: "start"|"pause"|"resume"|"stop") => post<DiagnosticSnapshot>(`/api/diagnostics/${action}`, action === "start" ? {frontend_revision: DIAGNOSTIC_UI_REVISION} : undefined),
+  diagnosticImport: (listings: unknown[], manually_collected: boolean) => post<{accepted:number}>("/api/diagnostics/import", {listings, manually_collected}),
+  diagnosticHistorical: (job_ids: number[]) => post<{accepted:number}>("/api/diagnostics/historical", {job_ids}),
+  diagnosticDetail: (trace: string) => request<Record<string,any>>(`/api/diagnostics/jobs/${encodeURIComponent(trace)}`),
+  manualHandoff: (id:number) => request<Record<string,any>>(`/api/jobs/${id}/handoff`),
+  diagnosticRegression: (baseline_run_id:string) => post<Record<string,any>>("/api/diagnostics/regression",{baseline_run_id}),
+  diagnosticReview: (trace: string, review: {decision:string;reason:string;reviewer:string;expected_resume_id?:string|null}) => post<Record<string,any>>(`/api/diagnostics/jobs/${encodeURIComponent(trace)}/review`, review),
   stats: (signal?: AbortSignal) => request<Stats>("/api/stats", { signal }),
   agent: (signal?: AbortSignal) => request<AgentState>("/api/agent", { signal }),
   start: (mode: Mode, portals: Portal[]) => post<AgentState>("/api/agent/start", { mode, portals }),
@@ -495,6 +518,8 @@ export const api = {
     post<JobDetail>(`/api/jobs/${id}/action`, { action, ...extra }),
   reevaluate: (id: number, useAi: boolean) => post<JobDetail>(`/api/jobs/${id}/reevaluate?use_ai=${useAi}`),
   events: (limit = 40, signal?: AbortSignal) => request<EventItem[]>(`/api/events?limit=${limit}`, { signal }),
+  runEvents: (id: number, stream: string, signal?: AbortSignal) =>
+    request<EventItem[]>(`/api/events?run_id=${id}&stream=${stream}&limit=50`, {signal}),
   pendingQuestions: () => request<QA[]>("/api/questions/pending"),
   needsYou: (includeParked = false, signal?: AbortSignal) =>
     request<NeedsYouResponse>(`/api/needs-you${includeParked ? "?include_parked=true" : ""}`, { signal }),

@@ -102,12 +102,16 @@ export function AgentControls({ agent, onChange, defaultPortals }: {
       </div>
 
       <div className="row">
-        <button className="btn primary" disabled={busy || running || paused || portals.length === 0}
+        <button className="btn primary" disabled={!agent || agent.worker_spawning_enabled === false || busy || running || paused || portals.length === 0}
                 onClick={act(() => api.start(mode, portals))}>Start</button>
         <button className="btn" disabled={busy || !running} onClick={act(api.pause)}>Pause</button>
         <button className="btn" disabled={busy || !paused} onClick={act(api.resume)}>Resume</button>
         <button className="btn danger" disabled={busy || (!alive && desired === "STOPPED")} onClick={act(api.stop)}>Stop</button>
       </div>
+
+      {agent?.worker_spawning_enabled === false && <p className="small">
+        Worker startup is disabled in this runtime. <Link href="/diagnostics">Evaluate a manually supplied listing</Link>.
+      </p>}
 
       {alive && agent && (agent.current_job || agent.current_step || agent.current_activity) && (
         <div className="now" aria-live="polite">

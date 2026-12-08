@@ -38,7 +38,7 @@ class Strict(BaseModel):
 def _state(db: Session) -> dict[str, Any]:
     st = AgentState.get(db)
     current = db.get(Job, st.current_job_id) if st.current_job_id else None
-    return agent_dict(st, agent_is_alive(st), current)
+    return agent_dict(st, agent_is_alive(st), current) | {"worker_spawning_enabled": get_settings().agent_spawn_enabled}
 
 
 @router.get("")

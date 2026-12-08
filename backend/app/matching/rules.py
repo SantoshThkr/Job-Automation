@@ -450,6 +450,10 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
             ctx.flags.append(f"Verify current enrolment: the employer states '{restriction[0]}'")
         elif profile.professional.total_experience_years:
             ctx.blockers.append(f"Employer explicitly restricts eligibility: '{restriction[0]}'; you have professional experience")
+    if (not restriction and re.search(r"fresh engineering graduates|fresh (?:graduates|freshers)",job.description,re.I)
+            and profile.professional.total_experience_years>2
+            and not re.search(r"experienced (?:candidates|professionals) (?:are )?welcome|all experience levels",job.description,re.I)):
+        ctx.flags.append("Ambiguous career-level eligibility: advert targets fresh graduates; verify experienced-candidate eligibility and interest")
     batch = re.search(r"(?:graduation (?:year|batch)|batch of|graduating class of)\s*[:=-]?\s*((?:20\d{2})(?:\s*(?:/|or|,)\s*20\d{2})*)\s*(?:graduates? )?only\b",
                       eligibility_text, re.I) or re.search(
         r"\b(20\d{2}(?:\s*(?:/|or|,)\s*20\d{2})*)\s+graduates?\s+only\b", eligibility_text, re.I) or re.search(
@@ -537,7 +541,7 @@ def evaluate_rules(profile: Profile, job: JobInput, analysis: JobAnalysis | None
     if a.title_seniority == "manager" and re.search(r"\b(?:manage|lead and scale)\b[^.\n]{0,75}\bengineering teams?\b",
                                                     job.description, re.I):
         ctx.blockers.append("Management role: the description assigns leadership of engineering teams")
-    _employment_and_kind(job, a, ctx)
+    _employment_and_kind(profile, job, a, ctx)
     if re.search(r"\b(?:developer|engineer) internship\b",job.description[:400],re.I):
         ctx.flags.append("Description identifies an internship; confirm interest rather than treating it as a permanent engineering vacancy")
     weights = dict(WEIGHTS)
@@ -617,7 +621,7 @@ _TERMS = [
 ]
 
 
-def _employment_and_kind(job: JobInput, a: JobAnalysis, ctx: _Ctx) -> None:
+def _employment_and_kind(profile: Profile, job: JobInput, a: JobAnalysis, ctx: _Ctx) -> None:
     """What the skill share cannot see: a CMS site-building role, a designer's role, terms that are yours to decide,
     and a share resting on almost no evidence (run 76: a WordPress / Shopify role and a "Freelance Web Designer &
     Developer" - two skill mentions, "responsive" and "accessibility" - were queued at 76.6 and 84.2)."""
@@ -636,10 +640,14 @@ def _employment_and_kind(job: JobInput, a: JobAnalysis, ctx: _Ctx) -> None:
     platforms = sorted({re.sub(r"\s+", " ", m.lower()) for m in _PLATFORM_ROLE.findall(text)})
     if platforms and (_PLATFORM_ROLE.search(job.title or "") or len(_PLATFORM_ROLE.findall(text)) >= 3):
         names = ", ".join(n.title() for n in platforms)
-        if not set(a.required_skills) & _MODERN_FRONTEND and a.title_category != "frontend":
+        engineering_duties = [d for d in a.requirements.get("duties",[]) if re.search(
+            r"(?:build|develop|implement|maintain|design)[^.]{0,100}(?:React|Angular|TypeScript|front.end|frontend|web applications)",d,re.I)]
+        required_platform = any(ob.get("strength")=="required" and _PLATFORM_ROLE.search(ob.get("evidence",""))
+                                for ob in a.requirements.get("obligations",[]))
+        if not engineering_duties and not set(a.required_skills) & _MODERN_FRONTEND and a.title_category != "frontend":
             ctx.blockers.append(f"Platform-specific role ({names}): customising a vendor platform - the description "
                                 "requires no React, Angular, Vue or TypeScript work")
-        else:
+        elif required_platform or _PLATFORM_ROLE.search(job.title or ""):
             ctx.flags.append(f"Platform-specific role ({names}): customising a vendor platform rather than building a "
                              "web frontend - yours to decide")
     if m := _SPECIALTY.search(job.title or ""):
@@ -647,6 +655,15 @@ def _employment_and_kind(job: JobInput, a: JobAnalysis, ctx: _Ctx) -> None:
     if re.search(r"\bdesigner\b", job.title or "", re.I):
         ctx.flags.append(f"Title names a design role ('{job.title}') - not a developer role by itself")
     terms = [name for name, rx in _TERMS if rx.search(text)]
+    if "contract" in terms or "freelance" in terms:
+        from app.candidate import CandidateEvidence
+        evidence = CandidateEvidence(profile)
+        contract = profile.work_preferences.open_to_contract
+        if evidence.records("preference.contract"):
+            fact = evidence.fact("preference.contract")
+            contract = fact.value if fact and (contract is None or contract == fact.value) else None
+        if contract is True:
+            terms = [term for term in terms if term not in {"contract", "freelance"}]
     if terms:
         ctx.flags.append(f"Employment terms are yours to decide: {', '.join(terms)}")
     distinct = [s for s in a.skills if (d := skill_def(s)) is not None and not d.signal_only]

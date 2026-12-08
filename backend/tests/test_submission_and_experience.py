@@ -218,18 +218,21 @@ async def test_retry_verification_never_resubmits(site_server, tmp_path, clean_d
     assert item_kind is None
 
 
-def test_unverified_submission_in_needs_you_and_mark_as_applied(clean_db, site_server):
+def test_unverified_submission_cannot_be_confirmed_by_manual_report(clean_db):
     from fastapi.testclient import TestClient
 
     from app.main import create_app
 
-    job_id = _uncertain_job(site_server, f"{site_server}/submit-lab/form.html")
+    job_id = _uncertain_job("https://jobs.example.test", "https://jobs.example.test/submit-lab/form.html")
     with TestClient(create_app()) as c:
         item = next(i for i in c.get("/api/needs-you").json()["items"] if i["job_id"] == job_id)
         assert item["stop_kind"] == "unconfirmed" and item["resume"] == "verify_first"
         assert item["verification"] == "uncertain"
         r = c.post(f"/api/jobs/{job_id}/action", json={"action": "mark_applied", "note": "Checked on the site"})
-        assert r.json()["status"] == "APPLIED"
+        assert r.status_code == 409
+        current = c.get(f"/api/jobs/{job_id}").json()["application"]
+        assert current["submit_attempted"] and not current["confirmed"]
+        assert current["workflow_state"] == "SUBMISSION_UNCERTAIN"
 
 
 # ================================================================ Goal 2: experience values

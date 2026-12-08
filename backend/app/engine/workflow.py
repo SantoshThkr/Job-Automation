@@ -180,6 +180,8 @@ def hold(session, job, reason, *, run_id=None):
 
 
 def submission_state(app):
+    if app.verification_state == "user_reported" and not app.confirmed:
+        return "USER_REPORTED_COMPLETION"
     if app.confirmed:
         return "SUBMISSION_CONFIRMED"
     if app.submit_attempted:

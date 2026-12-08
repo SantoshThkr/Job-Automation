@@ -61,14 +61,14 @@ def rank_documents(profile, job, analysis):
     )
     ai = bool(
         re.search(
-            r"(?:build|develop|design|integrat)\w*[^.\n]{0,100}(?:\bLLMs?\b|\bRAG\b|AI agents?|agentic|GenAI|AI.powered (?:features|applications|chat|interfaces))",
+            r"(?:build|develop|design|integrat|connect)\w*[^.\n]{0,100}(?:\bLLMs?\b|\bRAG\b|AI agents?|agentic|GenAI|AI (?:features|applications)|AI.powered (?:features|applications|chat|interfaces))",
             work,
             re.IGNORECASE,
         )
     )
     category = (
         "fullstack_ai"
-        if ai and (be or "fullstack_ai" in analysis.get("requirements", {}).get("tracks", []))
+        if ai
         else "fullstack"
         if be or not fe and "fullstack" in analysis.get("requirements", {}).get("tracks", [])
         else "frontend"
