@@ -18,6 +18,9 @@ export function timeAgo(iso: string | null | undefined): string {
 }
 
 export const PORTAL_LABEL: Record<string, string> = {
+  ashby: "Ashby public boards",
+  greenhouse: "Greenhouse public boards",
+  lever: "Lever public boards",
   naukri: "Naukri",
   linkedin: "LinkedIn",
   instahyre: "Instahyre",

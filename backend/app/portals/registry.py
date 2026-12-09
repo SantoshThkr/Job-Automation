@@ -8,6 +8,7 @@ from app.portals.base import PortalAdapter
 from app.portals.instahyre import InstahyreAdapter
 from app.portals.linkedin import LinkedInAdapter
 from app.portals.naukri import NaukriAdapter
+from app.portals.public_boards import APIS, PublicBoard
 
 PORTALS: dict[str, type[PortalAdapter]] = {
     "naukri": NaukriAdapter,
@@ -22,6 +23,8 @@ def base_url_for(name: str) -> str:
 
 
 def create_adapter(name: str, engine: BrowserEngine, base_url: str | None = None) -> PortalAdapter | None:
+    if name in APIS:
+        return PublicBoard(name, engine)
     cls = PORTALS.get(name)
     if cls is None:
         return None

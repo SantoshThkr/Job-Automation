@@ -12,7 +12,7 @@ const MODES: { value: Mode; hint: string }[] = [
   { value: "review", hint: "Fills everything, then waits for your Approve before each submit." },
   { value: "auto", hint: "Submits automatically when every answer is confident; asks you (or parks the job) when it is not." },
 ];
-const PORTALS: Portal[] = ["naukri", "linkedin", "instahyre"];
+const PORTALS: Portal[] = ["naukri", "linkedin", "instahyre", "ashby", "greenhouse", "lever"];
 
 function stateTone(a: AgentState): string {
   if (!a.alive) return a.actual_state === "ERROR" ? "err" : "";

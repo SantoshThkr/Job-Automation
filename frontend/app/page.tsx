@@ -25,7 +25,8 @@ const STAT_CARDS: { key: string; label: string; href: string }[] = [
 const RUN_PARTS: [string, string][] = [
   ["result_applied", "applied"], ["result_dry_run", "dry-run"], ["result_manual_action_required", "need you"],
   ["result_failed", "failed"], ["relevant", "relevant"], ["skipped", "skipped"], ["new_jobs", "new"],
-  ["waiting_for_profile", "waiting for profile"],
+  ["prepared_handoffs", "handoffs prepared"], ["permission_holds", "application permission holds"],
+  ["discovery_permission_holds", "source permission holds"], ["waiting_for_profile", "waiting for profile"],
 ];
 
 function runSummary(stats: Record<string, number>): string {
@@ -41,10 +42,12 @@ export default function DashboardPage() {
   const [stream, setStream] = useState("matching");
   const profile = usePoll(api.profile, active ? 15000 : 30000);
   const recent = usePoll((signal) => api.jobs({ applications_only: true, sort: "updated", page_size: 8 }, signal), active ? 5000 : 30000);
-  const runs = usePoll((signal) => api.runs(8, signal), active ? 10000 : 30000);
+  const runs = usePoll((signal) => api.runs(8, signal), active ? 2500 : 10000);
   const runId = agent.data?.alive && agent.data.run_id || runs.data?.[0]?.id;
   const events = usePoll(signal => runId ? api.runEvents(runId, stream, signal) : Promise.resolve([]),
     active ? 2000 : 30000, [runId, stream]);
+  const shownRun = runs.data?.find(r=>r.id===runId);
+  const rs = shownRun?.stats;
   const [openRun, setOpenRun] = useState<number | null>(null);
 
   const refreshAll = () => {
@@ -102,6 +105,12 @@ export default function DashboardPage() {
             <option value="matching">Matching and exclusions</option><option value="search">Portal searches</option>
             <option value="workflow">Screening and application workflow</option><option value="ai">AI activity</option>
           </select></div>
+        {rs && <div className="small" aria-label="Selected run totals">
+          {rs.raw_cards !== undefined && <p><strong>Public board feeds</strong> · {rs.raw_cards} raw postings · {rs.unique_cards} unique · {rs.fresh_cards} inside window · {rs.excluded_age_cards} outside window · {rs.unknown_date_cards} date unknown</p>}
+          <p><strong>Run #{runId}</strong> · {rs.unique_listings || 0} unique listings processed · {rs.new_jobs || 0} newly retained · {rs.duplicates || 0} identity duplicates · {rs.ai_calls ?? "unrecorded"} AI calls</p>
+          <p>{rs.relevant || 0} APPLY · {rs.skipped || 0} SKIP · {rs.review_pending || 0} REVIEW · {rs.prepared_applications ?? rs.prepared_handoffs ?? 0} prepared ({rs.prepared_handoffs || 0} handoffs) · {rs.permission_holds ?? "unrecorded"} permission holds</p>
+          <p>{rs.submit_actions ?? "unrecorded"} actual submit attempts · {rs.confirmed_applications ?? "unrecorded"} confirmed · {rs.submission_failed ?? "unrecorded"} failed submissions · {rs.submission_uncertain ?? "unrecorded"} uncertain submissions</p>
+        </div>}
         {events.error && <p role="alert">{events.error}</p>}
         <div style={{maxHeight:310,overflowY:"auto"}}><ul className="timeline">
           {events.data?.map(e=><li key={e.id}>
@@ -112,7 +121,7 @@ export default function DashboardPage() {
               {e.type === "evaluated" && e.data.decision != null && <div>Selected resume: {String(e.data.resume || "None selected")}
                 {" · "}{typeof e.data.ai_used === "boolean" ? `AI ${e.data.ai_used ? "used" : "unused"} · ${e.data.ai_detail || ""}` : "AI usage unrecorded for this event"}</div>}
               {e.type === "search_done" && <div>{String(e.data.unique ?? "Unknown")} unique · {String(e.data.pages ?? "Unknown")} pages</div>}
-              {e.job_id && (e.type === "workflow_hold" || e.data.decision === "APPLY") &&
+              {e.job_id && (e.type === "workflow_hold" || e.type === "manual_plan_ready" || e.data.decision === "APPLY") &&
                 <Link href={`/jobs/${e.job_id}#manual-application`}>Review manual handoff →</Link>}
             </div></li>)}
         </ul></div>
@@ -120,7 +129,7 @@ export default function DashboardPage() {
       </div>
       <p className="small muted">All-time totals. Eligibility does not authorize an application. Workflow holds can overlap.</p>
       {s && <div className="card small">
-        <div><strong>Discovery:</strong> Latest run #{s.latest_run_id ?? "—"}: {s.raw_sightings ?? 0} raw sightings · {s.unique_jobs ?? 0} unique jobs. All time: {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
+        <div><strong>Discovery:</strong> All time: {s.jobs_discovered} retained jobs · {s.date_excluded ?? 0} date exclusions · {s.duplicates ?? 0} duplicates · {s.already_applied ?? 0} already applied</div>
         <div><strong>Matching:</strong> {s.relevant_jobs} eligible · {s.matching_skipped ?? 0} rejected · {s.matching_review ?? 0} require review</div>
         <div><strong>Application workflow:</strong> {s.queued ?? 0} queued · {s.actual_submission_attempts ?? 0} actual submission attempts · {s.confirmed_submissions ?? 0} confirmed submissions · {s.resume_coverage_holds ?? 0} resume coverage holds · {s.screening_holds ?? 0} screening holds · {s.permission_holds ?? 0} permission holds · {s.submission_failures ?? 0} submission failures · {s.uncertain_submissions ?? 0} uncertain submissions</div>
       </div>}

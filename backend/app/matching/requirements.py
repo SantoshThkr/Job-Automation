@@ -72,7 +72,7 @@ _DUTIES = (
 _OTHER = r"Perks and benefits|Role Summary|Detailed JD|Company Description|About the Company|About Us|Benefits|What We Offer|Required Details|How to Apply|Education Qualification"
 _HEADERS = re.compile(r"\b(" + _OPTIONAL + "|" + _REQUIRED + "|" + _DUTIES + "|" + _OTHER + r")\s*:?\s*", re.IGNORECASE)
 _OPTIONAL_CUE = re.compile(
-    r"\bnot (?:strictly )?(?:required|mandatory|essential)\b|\boptional\b|\bpreferred\b|nice.to.have|good.to.have|\bbonus\b|desirable|beneficial|advantage|\ba plus\b|willingness to learn|willing to learn",
+    r"\bnot (?:strictly )?(?:required|mandatory|essential)\b|\boptional\b|\bpreferred\b|nice.to.have|good.to.have|\bbonus\b|desirable|beneficial|advantage|\ba (?:strong |big )?plus\b|willingness to learn|willing to learn",
     re.IGNORECASE,
 )
 _MUST = re.compile(
@@ -874,7 +874,7 @@ def evaluate_obligations(requirements, profile, mine, evidence=None):
             if not re.search(r"B\.?Tech|B\.E\.?\b|bachelor of engineering",degrees,re.I):
                 flags.append("Ambiguous engineering-degree/equivalence requirement: "+text)
     if requirements.non_engineering:
-        blockers.append("Description assigns non-engineering duties outside frontend/full-stack/AI engineering")
+        blockers.append("Core role duties fall outside frontend, full-stack and AI application engineering")
     return list(dict.fromkeys(blockers)), list(dict.fromkeys(flags)), checks
 
 

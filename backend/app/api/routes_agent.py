@@ -26,7 +26,9 @@ from app.models import ActualState, AgentMode, AgentState, DesiredState, Job, Ru
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
-VALID_PORTALS = {"naukri", "linkedin", "instahyre"}
+from app.portals.public_boards import APIS
+
+VALID_PORTALS = {"naukri", "linkedin", "instahyre", *APIS}
 Name = Annotated[str, StringConstraints(max_length=32)]  # a mode / portal name; checked against the known ones
 
 
@@ -79,7 +81,7 @@ def start(body: StartRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     if body.mode and body.mode not in {m.value for m in AgentMode}:
         raise HTTPException(400, f"mode must be one of {[m.value for m in AgentMode]}")
     if body.portals is not None and set(body.portals) - VALID_PORTALS:
-        raise HTTPException(400, "unknown portal(s); use naukri, linkedin, instahyre")
+        raise HTTPException(400, "Unknown discovery source")
     settings = get_settings()
     settings.ensure_dirs()
     with _start_lock, open(settings.data_path / "agent.start.guard", "a+") as guard:
@@ -92,9 +94,6 @@ def start(body: StartRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
             return _state(db)  # duplicate Start: no spawn, configuration change or duplicate event
         if not settings.agent_spawn_enabled:
             return _state(db) | {"message": "Worker spawning is disabled; no agent started"}
-        from app.profile import get_profile
-        if not get_profile().workflow.permitted_origins:
-            raise HTTPException(409, "Platform permission hold: no permitted portal or ATS workflow is configured. Worker not started.")
         # Maintenance and an independently started worker use this same stable lock inode.
         with open(settings.data_path / "agent.lock.guard", "a+") as worker_guard:
             try:

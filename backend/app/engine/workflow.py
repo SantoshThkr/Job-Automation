@@ -21,10 +21,19 @@ def origin(url):
     return f"{p.scheme.lower()}://{p.netloc.lower()}" if p.scheme in {"http", "https"} and p.netloc else ""
 
 
+def read_reason(profile, url, stage):
+    workflow = profile.workflow
+    allowed = workflow.discovery_origins if stage == "discovery" else workflow.description_origins
+    site = origin(url)
+    if site and site in {origin(u) for u in [*allowed, *workflow.permitted_origins]}:
+        return ""
+    return f"Platform restriction: {stage} access is not authorized for {site}"
+
+
 def authorization_reason(profile, url, *, submitting=False):
     site = origin(url)
     if not site or site not in {origin(u) for u in profile.workflow.permitted_origins}:
-        return "Platform restriction: no permitted workflow recorded for this origin"
+        return f"Platform restriction: no permitted workflow recorded for this origin ({site or 'unknown origin'})"
     if submitting and not profile.workflow.submission_authorized:
         return "Employer-specific approval: submission authorization is required"
     return ""

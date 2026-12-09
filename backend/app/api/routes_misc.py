@@ -124,7 +124,7 @@ def recent_events(limit: int = Query(50, ge=1, le=300), db: Session = Depends(ge
         stmt = stmt.where(or_(ApplicationEvent.type.like("ai%"), ApplicationEvent.data["ai_used"].as_boolean().is_not(None)))
     elif stream == "workflow":
         stmt = stmt.where(or_(ApplicationEvent.application_id.is_not(None), ApplicationEvent.type.in_(
-            ["workflow_hold", "queue", "apply_started", "dry_run", "manual_required", "user_reported_completion", "blocked"])))
+            ["manual_plan_ready", "workflow_hold", "queue", "apply_started", "dry_run", "manual_required", "user_reported_completion", "blocked"])))
     rows = db.scalars(stmt.order_by(ApplicationEvent.id.desc()).limit(limit)).all()
     return [event_dict(e) | {"job_title": e.job.title if e.job else None,
                              "job_company": e.job.company if e.job else None, "run_id": e.run_id,

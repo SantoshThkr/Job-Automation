@@ -89,6 +89,7 @@ class OllamaProvider:
         self._supports_think_flag = True
         self.keep_alive = s.ollama_keep_alive
         self.paused = ""  # why the model must not be loaded right now (memory pressure); "" = may be used
+        self.chat_requests = 0
         self.loaded = False  # a request was sent since the last unload (so there may be a model to free)
 
     def pause(self, reason: str) -> None:
@@ -191,10 +192,12 @@ class OllamaProvider:
             body["think"] = False
         try:
             async with self._client() as c:
+                self.chat_requests += 1
                 r = await c.post("/api/chat", json=body)
                 if r.status_code == 400 and "think" in r.text.lower() and "think" in body:
                     self._supports_think_flag = False
                     body.pop("think")
+                    self.chat_requests += 1
                     r = await c.post("/api/chat", json=body)
                 if r.status_code == 404:
                     raise AIUnavailable(f"model '{self.model}' not found: {r.text[:200]}")

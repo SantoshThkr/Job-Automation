@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict
+from types import SimpleNamespace
 
 from app.answers.answerer import Answerer
 from app.answers.question_bank import QuestionContext
@@ -61,13 +62,18 @@ async def handoff(db, job, profile, window):
     answers = []
     unresolved = []
     answerer = Answerer(profile, None, memory_lookup=readonly_memory(), allow_ai=False)
-    for qa in job.application.answers if job.application else []:
+    retained = job.application.answers if job.application else []
+    published = (job.match_details or {}).get("discovery_identity", {}).get("public_questions", [])
+    for qa in retained or [SimpleNamespace(**q) for q in published]:
+        if qa.field_type == "unknown":
+            unresolved.append({"question":qa.question, "required":qa.required, "note":"Unsupported published field type"})
+            continue
         ctx = QuestionContext(qa.question, field_type=qa.field_type, options=qa.options or [],
                               required=qa.required, job=inp, portal=job.portal)
         answer = await answerer.answer(ctx)
         item = {'question': qa.question, 'options': qa.options or [], 'required': qa.required,
                 **asdict(answer), 'control_verified': False}
-        (unresolved if answer.needs_review or answer.value is None else answers).append(item)
+        (unresolved if answer.needs_review or not (answer.value or "").strip() else answers).append(item)
     date_state, date_reason = verdict(posted_of(job), window)
     conflict = posting_conflict(job)
     closed = listing_closed(job)
@@ -78,16 +84,17 @@ async def handoff(db, job, profile, window):
     plan_ready = eligible and bool(resume)
     can_review = plan_ready and not history and date_state == 'in'
     questions_available = bool(answers or unresolved)
-    return {'job_id': job.id, 'url': job.url, 'decision': match['decision'], 'reasons': match['blockers'] or match['flags'] or match['reasons'],
+    form_url = job.external_url or job.url
+    return {'job_id': job.id, 'url': form_url, 'decision': match['decision'], 'reasons': match['blockers'] or match['flags'] or match['reasons'],
             'resume': resume, 'resume_error': resume_error, 'answers': answers, 'unresolved_questions': unresolved,
-            'permission_blocker': authorization_reason(profile, job.url),
-            'submission_authorization_blocker': authorization_reason(profile, job.url, submitting=True),
+            'permission_blocker': authorization_reason(profile, form_url),
+            'submission_authorization_blocker': authorization_reason(profile, form_url, submitting=True),
             'history_blocker': history, 'recency': date_state, 'recency_reason': date_reason, 'posting_conflict': conflict,
             'stages': {'eligible': eligible, 'resume_ready': bool(resume), 'preparation_plan_ready': plan_ready,
                        'screening_evidence_unavailable': not questions_available,
-                       'manual_application_ready': can_review and questions_available and not any(q['required'] for q in unresolved),
+                       'manual_application_ready': can_review and bool(retained) and questions_available and not any(q['required'] for q in unresolved),
                        'manual_form_review_available': can_review,
-                       'permission_held': bool(authorization_reason(profile, job.url)),
+                       'permission_held': bool(authorization_reason(profile, form_url)),
                        'actual_submission_attempted': bool(job.application and job.application.submit_attempted),
                        'confirmed_application': bool(job.application and job.application.confirmed),
                        'user_reported_completion': bool(job.application and job.application.verification_state == 'user_reported')},

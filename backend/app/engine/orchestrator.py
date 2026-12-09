@@ -17,6 +17,7 @@ Guarantees:
 from __future__ import annotations
 
 import asyncio
+import httpx
 import logging
 import random
 import re
@@ -74,7 +75,8 @@ from app.portals.base import PortalAdapter, SearchQuery
 from app.portals.queries import frontend_queries
 from app.portals.types import ApplyOutcome, ApplyResult, JobPosting
 from app.profile import Profile, blocking_issues, get_profile_store
-from app.engine.workflow import authorization_reason, changed_attempt, classify, hold, last_attempt, prepare, submission_state
+from app.portals.public_boards import APIS, PublicBoard
+from app.engine.workflow import read_reason, authorization_reason, changed_attempt, classify, hold, last_attempt, prepare, submission_state
 
 log = logging.getLogger(__name__)
 
@@ -231,7 +233,10 @@ class Orchestrator:
         snap = self.control.snapshot(fresh=True)
         self.mode = AgentMode(snap.mode) if snap.mode in {m.value for m in AgentMode} else AgentMode.DRY_RUN
         portals = [p for p in (snap.portals or self.profile.search.portals)]
-        self.stats = Counter()
+        self.stats = Counter(dict.fromkeys(("submit_actions","confirmed_applications","submission_failed",
+                                            "submission_uncertain","permission_holds","ai_calls"), 0))
+        provider = getattr(self.assistant, "provider", None)
+        self._ai_start = getattr(provider, "chat_requests", 0)
         self.portal_stats = defaultdict(Counter, {p: Counter(sightings=0) for p in portals})
         self.adapters.clear()
         self.portal_limits.clear()
@@ -256,16 +261,21 @@ class Orchestrator:
                 self.recover_interrupted()
             self._event(None, "recency", f"Job recency for this run: {self.window.label()} (chosen in the dashboard; "
                                          "older postings are not applied to)")
-            if self.only_jobs is None and not self.search_only:
+            native_discovery = any(
+                not read_reason(self.profile, adapter.base_url, "discovery")
+                for name in portals if name not in APIS and (adapter := self._adapter(name))
+            )
+            if self.only_jobs is None and not self.search_only and native_discovery:
                 self._release_recency_skips()
-            if self.only_jobs is None and not self.search_only and _settings().reconsider_skipped:
+            if self.only_jobs is None and not self.search_only and native_discovery and _settings().reconsider_skipped:
                 self._reconsider_skipped()
             await self._report_ai_status()
             if await self._memory_blocked():  # out of memory before anything started: no browser is opened at all
                 portals = []
             else:
-                await self.engine.start()
-                await self._resources("run_start")
+                if native_discovery:
+                    await self.engine.start()
+                    await self._resources("run_start")
                 if self.search_only:
                     self._event(None, "limit", "Search only: new listings are found and evaluated; nothing in the "
                                                "queue is applied to or changed in this run")
@@ -303,6 +313,7 @@ class Orchestrator:
             with session_scope() as s:
                 run = s.get(Run, self.run_id)
                 if run is not None:
+                    self.stats["ai_calls"] = getattr(provider, "chat_requests", 0) - self._ai_start
                     run.status = status
                     run.error = error
                     run.stats = {**self.stats, **{f"portal.{p}.{k}": v for p, counts in self.portal_stats.items()
@@ -604,8 +615,21 @@ class Orchestrator:
                 potential = discovery_duplicate(s, job, include_queued=False)[1]
                 why = "Potential duplicate: requisition identity requires review" if potential else ""
                 current_profile = get_profile_store().load()
-                why = why or prepare(job, current_profile).reason
-                why = why or authorization_reason(current_profile, posting.url)
+                if not why:
+                    prepared = prepare(job, current_profile)
+                    why = prepared.reason
+                    if not why:
+                        form_url = (posting.external_url or posting.url) if portal in APIS else posting.url
+                        why = authorization_reason(current_profile, form_url)
+                        if why:
+                            from app.engine.manual_handoff import handoff
+                            plan = await handoff(s, job, current_profile, self.window)
+                            add_event(s,job.id,"manual_plan_ready","Approved resume and available screening evidence prepared for manual review",
+                                      run_id=self.run_id,data={"resume":prepared.resume.id,"answers":len(plan["answers"]),
+                                      "unresolved":len(plan["unresolved_questions"]),"stages":plan["stages"]})
+                            self.stats["prepared_handoffs"] += 1
+                            self.stats["prepared_applications"] += 1
+                            self.stats["permission_holds"] += 1
                 if why:
                     hold(s, job, why, run_id=self.run_id)
                     continue
@@ -663,34 +687,47 @@ class Orchestrator:
             self._event(None, "portal_unknown", f"No adapter for portal '{portal}'", level="warning")
             return
         assert self.profile is not None
-        reason = authorization_reason(get_profile_store().load(), adapter.base_url)
+        public = isinstance(adapter, PublicBoard)
+        reason = "" if public else read_reason(get_profile_store().load(), adapter.base_url, "discovery")
         if reason:
             self._discovery_done.add(portal)
+            self.stats["discovery_permission_holds"] += 1
             self._event(None, "workflow_hold", f"{adapter.display_name} discovery: {reason}", portal=portal)
             return
-        self.control.activity(f"{adapter.display_name}: checking login")
-        self.control.live(job_id=None, step=f"Checking {adapter.display_name} login", phase="discovering")
-        await adapter.ensure_logged_in(DBHumanGate(self.control))
+        if not public:
+            self.control.activity(f"{adapter.display_name}: checking login")
+            self.control.live(job_id=None, step=f"Checking {adapter.display_name} login", phase="discovering")
+            await adapter.ensure_logged_in(DBHumanGate(self.control))
         search = self.profile.search
         from app.engine.recency import strictest
         from app.candidate import CandidateEvidence
         overall = CandidateEvidence(self.profile).duration("overall")
         budget = min(search.max_queries_per_portal, self.max_searches if self.max_searches is not None else search.max_queries_per_portal)
-        with session_scope() as s:
-            history = query_history(s, portal)
-        plan = plan_searches(portal, search.queries, search.locations, history=history, budget=budget, seed=self.run_id or 0)
+        if public:
+            from app.portals.queries import QuerySpec
+            boards = list(dict.fromkeys(search.public_boards.get(portal, [])))
+            plan = [(QuerySpec(board, "all", board), "") for board in boards[:budget]]
+            combinations = len(boards)
+            if not boards:
+                self._event(None, "search_failed", f"No employer boards configured for {portal}", portal=portal)
+        else:
+            with session_scope() as s:
+                history = query_history(s, portal)
+            plan = plan_searches(portal, search.queries, search.locations, history=history, budget=budget, seed=self.run_id or 0)
+            combinations = len(compile_queries(portal,search.queries))*len(set(search.locations or ['']))
         if search_budget is not None:
             plans = self._discovery_plans
             plan = plans.setdefault(portal, plan)
             offset = self._discovery_offsets.get(portal, 0)
             full_length = len(plan)
             plan = plan[offset:offset + search_budget]
-        combinations = len(compile_queries(portal,search.queries))*len(set(search.locations or ['']))
         completed = 0
         termination = "query_budget" if len(plan)<combinations else "plan_complete"
         for spec, location in plan:
             await self.control.checkpoint()
             remaining = search.max_unique_jobs_per_portal - self.portal_stats[portal]["unique"]
+            if public:
+                remaining = min(remaining, search.public_evaluation_limit-self.portal_stats[portal]["unique"])
             if remaining <= 0:
                 termination = "unique_budget"
                 self._event(None, "limit", f"{adapter.display_name}: configured unique-listing budget reached")
@@ -708,6 +745,10 @@ class Orchestrator:
                             posted_within_days=min((w.search_days() for w in self._windows() if w.search_days() is not None),default=None), max_pages=search.max_pages_per_query,
                             max_jobs=min(search.max_jobs_per_query, remaining), easy_apply_only=search.linkedin_easy_apply_only,
                             extra={"track": spec.track, "query_group": spec.group, "repeat_pages_before_stop": search.repeat_pages_before_stop})
+            if public:
+                q.extra.update(public_window=self.window,
+                               preferred_locations=self.profile.work_preferences.preferred_locations,
+                               search_locations=search.locations + self.profile.work_preferences.authorized_countries)
             label = f"{adapter.display_name}: '{keywords}'" + (f" in {location}" if location else "")
             self.control.activity(f"Searching {label}")
             self.control.live(job_id=None, step=f"Searching {label}", phase="discovering")
@@ -747,6 +788,11 @@ class Orchestrator:
                             new_relevant_unique += int(job.run_id==self.run_id)
                     if self.portal_stats[portal]["unique"] >= search.max_unique_jobs_per_portal:
                         break
+            except httpx.HTTPError as exc:
+                if not public:
+                    raise
+                self.stats["search_errors"] += 1
+                self._event(None,"search_failed",f"{label}: public API {type(exc).__name__}: {exc}", portal=portal, level="error")
             except NavigationFailed as exc:
                 if is_network_error(exc):raise
                 self._event(None,"search_failed",f"{label}: {exc}",level="error")
@@ -757,7 +803,13 @@ class Orchestrator:
                 self.stats["seen_before"]+=repeats
                 self.portal_stats[portal]["sightings"]+=repeats
                 found+=repeats
+            metrics = q.extra.get("metrics", {})
+            if public:
+                for key in ("raw_cards","unique_cards","fresh_cards","excluded_age_cards","unknown_date_cards","repeated_cards"):
+                    self.stats[key] += metrics.get(key, 0)
             with session_scope() as s:
+                self.stats["ai_calls"] = getattr(getattr(self.assistant, "provider", None), "chat_requests", 0) - getattr(self,"_ai_start",0)
+                s.get(Run,self.run_id).stats = dict(self.stats)
                 add_event(s,None,"search_done",f"{label}: {found} job(s) found, {fresh} not already seen in this run",run_id=self.run_id,
                           data={"portal":portal,"query_group":spec.group,"track":spec.track,"query":keywords,"location":location,
                                 "searches":1,"sightings":found,"unique":fresh,"relevant_unique":relevant_unique,
@@ -883,6 +935,11 @@ class Orchestrator:
         self.control.live(job_id=job_id, step=f"Reading the job description: {posting.title} @ {posting.company}",
                           url=posting.url, phase="discovering")
         if not posting.details_loaded:
+            why = read_reason(get_profile_store().load(), posting.url, "description")
+            if why:
+                with session_scope() as s:
+                    hold(s, s.get(Job, job_id), why, run_id=self.run_id)
+                return
             await self.engine.fresh_page()  # one tab per job read: search results were already collected
             posting = await adapter.fetch_details(posting)
         with session_scope() as s:
@@ -943,6 +1000,8 @@ class Orchestrator:
             detail["revisions"] = matching_revisions(self.profile, job, checked_window)
             from app.portals.discovery import complete_description
             detail["discovery_identity"] = {"potential_duplicate_job_id":potential_duplicate,"cached_details":bool(posting.extra.get("cached_details")),"requisition_id":posting.extra.get("requisition_id"),"complete_description":bool(posting.details_loaded) and complete_description(posting.description)}
+            if "public_questions" in posting.extra:
+                detail["discovery_identity"]["public_questions"] = posting.extra["public_questions"]
             save_match(s, job, detail)
             add_event(s, job.id, "evaluated", f"{decision.value} (score {result.score}): {why}"[:1000],
                       run_id=self.run_id, data={"score": result.score, "decision": decision.value,
@@ -1073,7 +1132,8 @@ class Orchestrator:
                        "Potential duplicate: requisition identity requires review" if potential else "")
                 why = why or ("Eligibility review: job is not queued" if job.status != JobStatus.QUEUED else "")
                 why = why or prepared.reason
-                why = why or authorization_reason(profile, resume_url or posting.url)
+                form_url = (posting.external_url or posting.url) if adapter.name in APIS else posting.url
+                why = why or authorization_reason(profile, resume_url or form_url)
                 if not why and self._recency_gate(s, job):
                     why = job.status_reason
                 if not why and resume_url and changed_attempt(last_attempt(s, job_id), prepared.metadata):
@@ -1089,6 +1149,7 @@ class Orchestrator:
                                         resume_path=str(resume.absolute_path) if resume else None)
                 app_id = app.id
                 app.last_step = "prepared"
+                self.stats["prepared_applications"] += 1
                 add_event(s, job.id, "application_prepared", "Application preparation validated",
                           application_id=app_id, run_id=self.run_id,
                           data={**prepared.metadata, "attempt": app.attempts, "state": "APPLICATION_PREPARED"})
@@ -1149,6 +1210,7 @@ class Orchestrator:
                 current = prepare(job, get_profile_store().load())
                 if current.reason or changed_attempt(prepared.metadata, current.metadata):
                     raise ManualActionRequired(current.reason or "Resume readiness failure: evidence changed during preparation")
+                self.stats["submit_actions"] += 1
                 a.submit_attempted = True
                 a.last_step = "submit_clicked"
                 add_event(s, job_id, "submit", "Submission attempted; confirmation pending", application_id=app_id,
@@ -1524,6 +1586,7 @@ class Orchestrator:
                 app.verification_checked_at = utcnow()
             reason = result.message
             if status == JobStatus.APPLIED:
+                self.stats["confirmed_applications"] += 1
                 self.portal_stats[job.portal]["confirmed"] += 1
                 app.confirmed = True
                 app.confirmation_text = result.confirmation_text[:2000]
@@ -1544,6 +1607,8 @@ class Orchestrator:
                             "workflow_state": submission_state(app),
                             "hold_category": classify(reason)
                                 if status == JobStatus.MANUAL_ACTION_REQUIRED else ""})
+        if result.submit_attempted and result.verification in {"failed", "uncertain"}:
+            self.stats["submission_" + result.verification] += 1
         self.stats[f"result_{status.value.lower()}"] += 1
         self.control.live(step=f"{status.value.replace('_', ' ').title()}: {result.message[:200]}")
         log.info("Job %s -> %s (%s)", job_id, status.value, result.message)
@@ -1573,6 +1638,8 @@ _SUMMARY_PARTS = [
     ("already_applied", "already applied"), ("duplicates", "duplicates"), ("expired", "expired"),
     ("result_expired", "closed"), ("deferred", "deferred by limits"), ("new_jobs", "new jobs"),
     ("login_required", "portal(s) needing login"), ("job_errors", "job errors"), ("recovered", "recovered"),
+    ("prepared_handoffs", "manual handoffs prepared"), ("permission_holds", "application permission holds"),
+    ("discovery_permission_holds", "source permission holds"),
     ("waiting_for_profile", "waiting for your profile"),
 ]
 

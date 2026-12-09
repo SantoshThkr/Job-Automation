@@ -1,7 +1,7 @@
 // Typed client for the FastAPI backend (proxied through Next at /api).
 
 export type Mode = "dry_run" | "review" | "auto";
-export type Portal = "naukri" | "linkedin" | "instahyre";
+export type Portal = "naukri" | "linkedin" | "instahyre" | "ashby" | "greenhouse" | "lever";
 
 export interface Stats {
   matching_skipped?: number;

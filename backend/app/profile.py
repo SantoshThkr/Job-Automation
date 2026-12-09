@@ -178,6 +178,8 @@ class JobPreferences(_Model):
 
 
 class SearchConfig(_Model):
+    public_boards: dict[str, list[str]] = Field(default_factory=dict)
+    public_evaluation_limit: int = Field(default=20, ge=1, le=20)
     queries: list[str] = Field(default_factory=lambda: ["Frontend Developer"])
     locations: list[str] = Field(default_factory=list)
     portals: list[str] = Field(default_factory=lambda: ["naukri", "linkedin", "instahyre"])
@@ -227,6 +229,8 @@ class ResumeEntry(_Model):
 class WorkflowConfig(_Model):
     # Explicit operator evidence of permission and authorization. Empty by default;
     # neither a match nor a selected agent mode establishes platform permission.
+    discovery_origins: list[str] = Field(default_factory=list)
+    description_origins: list[str] = Field(default_factory=list)
     permitted_origins: list[str] = Field(default_factory=list)
     submission_authorized: bool = False
 

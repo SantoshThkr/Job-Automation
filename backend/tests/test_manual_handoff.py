@@ -87,3 +87,15 @@ def test_actual_questions_are_split_and_consent_not_inferred(manual_setup):
     assert len(data['answers'])==1 and len(data['unresolved_questions'])==1
     assert data['unresolved_questions'][0]['value'] is None
     assert not data['stages']['manual_application_ready']
+
+
+def test_published_optional_blank_is_not_an_answer(manual_setup):
+    client, jid, _ = manual_setup
+    with session_scope() as db:
+        job = db.get(Job, jid)
+        job.match_details = {**job.match_details, 'discovery_identity': {'public_questions': [
+            {'question': 'If yes, please describe:', 'required': False, 'field_type': 'text', 'options': []},
+        ]}}
+    plan = client.get(f'/api/jobs/{jid}/handoff').json()
+    assert plan['answers'] == []
+    assert len(plan['unresolved_questions']) == 1 and not plan['unresolved_questions'][0]['required']

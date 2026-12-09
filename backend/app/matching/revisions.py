@@ -5,7 +5,7 @@ import json
 from dataclasses import asdict
 from app.candidate import CandidateEvidence, document_digest
 
-MATCHING_RULE_REVISION = "live-findings-2026-12-08-2"
+MATCHING_RULE_REVISION = "live-findings-2026-12-08-3"
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
